@@ -59,7 +59,7 @@ If the target path already exists the script prints `[!] <path> already exists` 
 
 ## openbadges-keygenerator
 
-Generates a PEM key pair (private signing key + public verification key) for a badge section. The key algorithm is read from the badge's `key_type` field (`RSA`, `ECC`, or `ED25519`; default `RSA`), not from a command-line flag. With no `-g`, it prints help and exits.
+Generates a PEM key pair (private signing key + public verification key) for a badge section. The key algorithm is read from the badge's `key_type` field (`RSA`, `ECC`, or `ED25519`; default `RSA`; or the experimental post-quantum `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`), not from a command-line flag. With no `-g`, it prints help and exits.
 
 ### Synopsis
 
@@ -87,6 +87,8 @@ INFO - Public key saved at:  ./config/keys/verify_rsa_key_1.pem
 ```
 
 The key algorithm comes from the badge's `key_type` field, not from a flag, so key material does not depend on the OpenBadges version.
+
+An ML-DSA `key_type` (`ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87`, RFC 9964) is **experimental**: the keygenerator prints `[i] ML-DSA-65 is EXPERIMENTAL (RFC 9964): it signs OB 3.0 JWT-VC only and verifiers must opt in (--allow-pq).` (not part of the `--json` document), and exits with `[!] Could not generate the … key` if the installed `cryptography` has no ML-DSA support. The signer then picks the algorithm from the key file, refusing an ML-DSA key whose `key_type` (unset meaning `RSA`), private key and public key do not all match, and only `-V 3` with the default JWT-VC proof format accepts it. See [[Post-Quantum]].
 
 ## openbadges-signer
 
@@ -176,7 +178,7 @@ For OB3 the baked payload's format is **autodetected**: a compact JWT-VC is veri
 ### Synopsis
 
 ```sh
-openbadges-verifier -i FILE -r RECEPTOR [-l BADGE | -k FILE] [-c FILE] [-s] [--check-status] [--no-verify-status-list] [--resolve-did] [--json] [-V {1,2,3}] [-d]
+openbadges-verifier -i FILE -r RECEPTOR [-l BADGE | -k FILE] [-c FILE] [-s] [--check-status] [--no-verify-status-list] [--resolve-did] [--allow-pq] [--json] [-V {1,2,3}] [-d]
 ```
 
 | Short | Long | Meaning | Default |
@@ -190,6 +192,7 @@ openbadges-verifier -i FILE -r RECEPTOR [-l BADGE | -k FILE] [-c FILE] [-s] [--c
 | | `--check-status` | OB3 only: fetch the `credentialStatus` list and reject a revoked/suspended credential (requires network). The status list's own signature is verified by default, bound to the badge issuer | off |
 | | `--no-verify-status-list` | OB3 only: with `--check-status`, do **not** verify the status list's own signature — trust the revocation bit on the serving host's word. Only for issuers that serve an unsigned list; insecure otherwise | off |
 | | `--resolve-did` | OB3 only: when no trusted key is given, resolve the issuer DID (did:key/did:web) from the token to obtain the verification key | off |
+| | `--allow-pq` | OB3 JWT-VC only, **experimental**: accept ML-DSA (RFC 9964) signatures. Without it a badge whose issuer key is ML-DSA is refused, before any signature work, with a hint to re-run with this flag. It also covers an ML-DSA status list (`--check-status`) and an ML-DSA did:web key (`--resolve-did`). Applies to OB 3.0 only (an error with `-V 1`/`-V 2`). See [[Post-Quantum]] | off |
 | | `--json` | Emit a machine-readable JSON result instead of the human output (exit `0` = valid and issuer-trusted, `2` = valid signature but issuer untrusted, `1` = failure) | off |
 | `-V` | `--ob-version {1,2,3}` | `1` = legacy JWS (OB 1.0), `2` = strict OB 2.0 JWS, `3` = JWT-VC | `3` |
 | `-d` | `--debug` | Show debug messages at runtime | off |

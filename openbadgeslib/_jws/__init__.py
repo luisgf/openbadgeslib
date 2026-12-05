@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey, Ed25519PublicKey)
 
-from ..keys import KeyType, detect_key_type, key_to_pem
+from ..keys import KeyType, detect_key_type, is_ml_dsa, key_to_pem
 from ..errors import UnknownKeyType
 
 # Key objects PyJWT's ``prepare_key`` accepts as-is (its own supported backends).
@@ -100,6 +100,13 @@ def _allowed_algs_for_key(key: Any) -> Set[str]:
     return set()
 
 
+def _is_ml_dsa_key(key: Any) -> bool:
+    try:
+        return is_ml_dsa(detect_key_type(key_to_pem(key)))
+    except UnknownKeyType:
+        return False
+
+
 def sign(header_dict: Dict[str, Any], payload_dict: Dict[str, Any], key: Any) -> bytes:
     """Sign header+payload dicts and return raw signature bytes."""
     if key is None:
@@ -158,6 +165,12 @@ def verify_block(msg: Union[str, bytes], key: Optional[Any] = None) -> bool:
         raise MissingVerifier("JWS header 'alg' is missing or not a string")
 
     allowed = _allowed_algs_for_key(key)
+    if not allowed and _is_ml_dsa_key(key):
+        # Recognised, but not a JWS key type for OB 1.0/2.0. Fail closed before
+        # any crypto, with a message that says why (not "cannot determine").
+        raise SignatureError(
+            "ML-DSA keys are not supported for OpenBadges 1.0/2.0 JWS "
+            "(RFC 9964 ML-DSA is defined for OB 3.0 JWT-VC only)")
     if not allowed:
         # Fail closed: if the key type cannot be classified we cannot pin the
         # algorithm to it, so refuse rather than let the header's 'alg' dictate

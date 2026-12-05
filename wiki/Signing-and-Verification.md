@@ -24,6 +24,8 @@ The low-level JWS engine in `openbadgeslib/_jws/__init__.py` is backed by PyJWT'
 
 In practice the signers emit the 256-bit variant — `RS256` for RSA, `ES256` for ECC (Ed25519 has the single `EdDSA` variant). The wider RSA/EC family is *accepted* on verification for interoperability, but every verifier pins the allowed set to the key's own type, so an RSA key can never validate an `ES*` token and vice versa. There is deliberately no symmetric (`HS*`) or `alg: none` entry.
 
+OB 3.0 JWT-VC additionally supports the experimental post-quantum `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` (RFC 9964), registered on a private PyJWT instance rather than in this list. They are opt-in on both sides — the issuer chooses an ML-DSA `key_type`, the verifier passes `allow_pq=True` / `--allow-pq` — and are not available for OB 1.0/2.0 or Data Integrity. See [[Post-Quantum]].
+
 ## OB2: the strict JWS / hosted path
 
 For strict Open Badges 2.0 the unit of trust is a conformant **Assertion** — a JSON-LD Badge Object signed as a JWS. The work happens in `openbadgeslib/ob2/`.

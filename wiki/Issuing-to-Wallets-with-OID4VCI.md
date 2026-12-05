@@ -51,7 +51,7 @@ tx_code_length      = 6
 ; ... the usual keys ...
 ; Opt-in. Without it the badge is not published in the issuer metadata and
 ; cannot be offered. jwt_vc_json is revocable; vc+sd-jwt is the EUDI track and
-; needs key_type = ED25519 or ECC.
+; needs key_type = ED25519 or ECC (or, experimentally, ML-DSA-*).
 oid4vci_formats = jwt_vc_json
 ```
 
@@ -209,9 +209,14 @@ reports what could be freed. Without `--dry-run` it frees them. An index is rele
 
 Revoking a wallet-issued credential is the ordinary path: `openbadges-publish -V 3 --revoke <jti>`. The reservation is recorded under the credential's real `jti` from the start, precisely so this works.
 
+## Post-quantum badge keys (experimental)
+
+A badge whose `key_type` is `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87` (RFC 9964) may be offered in both formats: the issuer metadata then lists that key's own alg (for example `["ML-DSA-65"]`) in `credential_signing_alg_values_supported`. The wallet's side stays classical: `proof_signing_alg_values_supported` is still `ES256`, `ES384`, `EdDSA`, and the credential endpoint verifies key proofs against that list, so an ML-DSA holder key is not accepted through the credential endpoint (the Python API can bind one, see [[Post-Quantum]]). A wallet has to understand the ML-DSA alg to use the credential at all, and a standalone ML-DSA credential is not EUDI/HAIP-conformant (HAIP 1.0 requires ES256 as a minimum; the ARF's ECCG mechanisms recommend ML-DSA only combined with a classical signature). A configuration pairing a format with a key type that cannot sign it is refused when the config loads. See [[Post-Quantum]].
+
 ## Related
 
 - [[Signing and Verification]] — the credential formats and their proofs
 - [[Security Model]] — the threat model, and what this rail does not defend
 - [[Configuration]] — the full INI reference
 - [[CLI Reference]] — `--reclaim-unclaimed` and the status commands
+- [[Post-Quantum]] — ML-DSA badge keys (experimental)

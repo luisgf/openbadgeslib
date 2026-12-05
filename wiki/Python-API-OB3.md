@@ -80,7 +80,7 @@ Useful serialisation methods:
 OB3Signer(privkey_pem, algorithm='RS256')
 ```
 
-`privkey_pem` may be PEM bytes, a PEM string, or a key object. `algorithm` must be one of `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `ES512`, `EdDSA` — anything else raises `ValueError` at construction. Use an `RS*` algorithm with an RSA key, an `ES*` algorithm with an EC key, and `EdDSA` with an Ed25519 key.
+`privkey_pem` may be PEM bytes, a PEM string, or a key object. `algorithm` must be one of `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `ES512`, `EdDSA`, or the experimental `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` — anything else raises `ValueError` at construction. Use an `RS*` algorithm with an RSA key, an `ES*` algorithm with an EC key, `EdDSA` with an Ed25519 key, and an ML-DSA algorithm with an ML-DSA key of exactly that parameter set (a mismatch in either direction raises `ErrorSigningFile` on the first sign). Choosing an ML-DSA algorithm is the issuer's opt-in; see [Post-quantum (ML-DSA)](#post-quantum-ml-dsa-experimental).
 
 | Method | Returns | Purpose |
 | --- | --- | --- |
@@ -125,10 +125,10 @@ To issue to **many recipients at once**, call `issue_batch_from_conf(conf, badge
 ## Verifying — `OB3Verifier`
 
 ```python
-OB3Verifier(pubkey_pem)
+OB3Verifier(pubkey_pem, issuer_did=None, *, allow_pq=False)
 ```
 
-On construction the verifier detects the key type and **pins** the accepted JWS algorithms to that key family (`RS*` for RSA, `ES*` for EC, `EdDSA` for Ed25519). The token header can never dictate the algorithm, so `alg:none`, an HMAC downgrade, or cross-type confusion are all rejected up front. An unsupported key type raises `OB3VerificationError`.
+On construction the verifier detects the key type and **pins** the accepted JWS algorithms to that key family (`RS*` for RSA, `ES*` for EC, `EdDSA` for Ed25519). The token header can never dictate the algorithm, so `alg:none`, an HMAC downgrade, or cross-type confusion are all rejected up front. An unsupported key type raises `OB3VerificationError`. An ML-DSA key is refused here unless `allow_pq=True` (see [Post-quantum](#post-quantum-ml-dsa-experimental)).
 
 ```python
 verify(token, expected_recipient=None, check_status=False, *,
@@ -152,7 +152,7 @@ A missing assertion raises `OB3VerificationError`; unparseable XML raises `Error
 
 An **endorsement** is a Verifiable Credential a *third party* signs to vouch for an achievement, issuer or credential (OB 3.0 `endorsementJwt`, added to context 3.0.3 by errata v1.6). The model exposes them as compact JWT strings — `credential.endorsement_jwts`, `credential.issuer.endorsement_jwts`, `credential.achievement.endorsement_jwts`, and `credential.all_endorsement_jwts()` which gathers all three levels. `openbadges-verifier --json` reports the count as `endorsements`.
 
-Verify one with `verify_endorsement_jwt(token, download=None, endorser_pubkey_pem=None) -> dict`:
+Verify one with `verify_endorsement_jwt(token, download=None, endorser_pubkey_pem=None, *, allow_pq=False) -> dict`:
 
 ```python
 from openbadgeslib.ob3 import verify_endorsement_jwt
@@ -353,7 +353,7 @@ The achievement is always disclosed; the recipient identity (`credentialSubject`
 
 **Expiry and validity.** The credential's `validUntil` is also written as the issuer JWT's `exp` (the claim every SD-JWT VC verifier enforces), and a `validFrom` still ahead as `nbf`; `expires_in_s` can only shorten the expiry, never extend it. `verify_badge_sd_jwt` enforces the badge's own `validFrom` / `validUntil` on both trust paths, with the same clock-skew leeway as the other OB 3.0 verifiers, so a badge issued by another implementation that carries only a `validUntil` is refused once it has passed. A value that is not an ISO 8601 timestamp with an offset (as Python's `datetime.fromisoformat` reads it: stricter before 3.11, where some fractional-second spellings are refused) is refused, not skipped. What no verifier can catch is a `validUntil` that a third-party issuer made selectively disclosable and the holder withheld. Badges issued by 4.6.1 or earlier carry no `exp`, so only this library's verifier refuses them once expired: re-issue those, and any issued with a non-default `disclosable=`.
 
-**Keys:** Ed25519 (EdDSA), NIST P-256 (ES256), or NIST P-384 (ES384) — the signing algorithms `openvc-core` accepts for this track; RSA keys are rejected. The OpenID4VC High Assurance Interoperability Profile (HAIP) that EUDI wallets adopt restricts algorithms to the **P-256 (ES256)** family, so prefer a P-256 key for wallet interoperability; Ed25519 / P-384 work where HAIP-strict acceptance is not required.
+**Keys:** Ed25519 (EdDSA), NIST P-256 (ES256), or NIST P-384 (ES384) — the signing algorithms `openvc-core` accepts for this track; RSA keys are rejected. An ML-DSA-44/65/87 key is accepted as an **experimental** opt-in (the issuer picks it by passing such a key; the verifier needs `allow_pq=True`): it is not EUDI/HAIP-conformant on its own. The same opt-in covers an ML-DSA `x5c` chain, an ML-DSA-signed Token Status List and an ML-DSA (`AKP`) holder key. See [[Post-Quantum]]. The OpenID4VC High Assurance Interoperability Profile (HAIP) that EUDI wallets adopt restricts algorithms to the **P-256 (ES256)** family, so prefer a P-256 key for wallet interoperability; Ed25519 / P-384 work where HAIP-strict acceptance is not required.
 
 ```python
 from openbadgeslib.ob3.eudi import issue_badge_sd_jwt, verify_badge_sd_jwt
@@ -543,6 +543,28 @@ assert p.format == 'ldp_vc' and p.holder == holder_did
 ```
 
 Pass openbadgeslib's `bundled_contexts()` as `extra_contexts` so openvc-core canonicalizes the badge against the same pinned OB 3.0 `@context` set, never the network. The reported `holder` is the **authenticated** signer (never a self-asserted `holder` field); `require_holder_binding=True` additionally demands every embedded credential's `credentialSubject.id` equal that holder. Runnable end to end in [`examples/ob3_openid4vp_presentation.py`](https://github.com/luisgf/openbadgeslib/blob/master/examples/ob3_openid4vp_presentation.py).
+
+## Post-quantum (ML-DSA, experimental)
+
+ML-DSA (FIPS 204, JOSE `alg` `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` per RFC 9964) is supported for JWT-VC and SD-JWT VC. Generate a key with `KeyFactory(KeyType.ML_DSA_65)` (`KeyMLDSA`), sign with `OB3Signer(privkey_pem, algorithm='ML-DSA-65')`, and **opt in to verification** with `allow_pq=True`. The opt-in is checked before any signature work and must be exactly a `bool`. These are all the functions and methods that take it (keyword-only):
+
+| Function | Effect of `allow_pq=True` |
+| --- | --- |
+| `OB3Verifier(pubkey_pem, issuer_did=None, *, allow_pq=False)` | Accepts an ML-DSA key, pinned to its own parameter set. Without it the constructor raises `OB3VerificationError`. |
+| `OB3Verifier.for_issuer_did(did, download=None, *, allow_pq=False)` | As above for the resolved key; remembered, so a `did:web` key selected later by the token's `kid` is held to the same opt-in. `did:key` has no ML-DSA key type. |
+| `verify_endorsement_jwt(token, download=None, endorser_pubkey_pem=None, *, allow_pq=False)` | Accepts an ML-DSA endorser key. |
+| `check_credential_status(credential, download=None, *, verify_list=False, list_pubkey_pem=None, allow_pq=False)` | Accepts an ML-DSA status-list key; matters only with `verify_list=True`. `OB3Verifier.check_status` and `verify(check_status=True)` pass the verifier's own setting. |
+| `verify_badge(data, ob_version='3', *, …, allow_pq=False)` (`openbadgeslib.verify`) | What `openbadges-verifier --allow-pq` calls. A non-bool returns an invalid `VerifyResult`; no effect on OB 2.0 or Data Integrity. |
+| `verify_badge_sd_jwt(token, *, pubkey_pem=…, …, allow_pq=False)` (`openbadgeslib.ob3.eudi`) | Accepts a pinned ML-DSA issuer key (a non-bool raises `EudiError`); the issuer JWT's `alg` must be that key's parameter set. Also required for a Key-Binding JWT signed with ML-DSA and, on the `x5c_trust_anchors` path, for an ML-DSA certificate chain. |
+| `status_list_token_resolver(*, pubkey_pem, download=None, leeway_s=60, allow_pq=False)` (`openbadgeslib.ob3.eudi`) | Accepts an ML-DSA status-list key (a non-bool raises `EudiError`); the token's `alg` must be that key's parameter set. |
+
+What is refused with an ML-DSA key: OpenBadges 1.0/2.0, Data Integrity (`OB3LdpSigner` / `OB3LdpVerifier` stay Ed25519), `did_key_from_pem` / `multikey_from_pem` (no `did:key` encoding exists; use a `did:web` document, where `build_did_document(did, [(name, public_jwk_from_pem(pub_pem))])` writes the key as an RFC 9964 `AKP` `publicKeyJwk`, or `did_jwk_from_jwk`). For SD-JWT VC, `issue_badge_sd_jwt` signs under an ML-DSA key's parameter set, with or without `x5c`, and `holder_jwk` may be an `AKP` public JWK; OID4VCI wallet key proofs stay classical. The Bitstring Status List credential from `sign_status_list_credential(vc, priv_pem, 'ML-DSA-65')` is an ordinary JWT-VC. Everything else about the status, DID and wallet tracks is as described above. Details, sizes and the interoperability caveats: [[Post-Quantum]].
+
+```python
+priv_pem, pub_pem = KeyFactory(KeyType.ML_DSA_65).generate_keypair()
+token = OB3Signer(priv_pem, algorithm='ML-DSA-65').sign(credential)
+credential = OB3Verifier(pub_pem, allow_pq=True).verify(token)
+```
 
 ## Errors
 

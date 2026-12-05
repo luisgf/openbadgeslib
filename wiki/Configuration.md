@@ -150,13 +150,13 @@ Define one section per badge. The part after `badge_` is the badge id you pass t
 | `hosted_assertions_base` | `https://.../assertions/` | OB 2.0 hosted mode (`-V 2 -H`): base URL where per-recipient assertion JSON files are published. |
 | `private_key` | `${paths:base_key}/sign_rsa_key_1.pem` | Path to the signing (private) key. |
 | `public_key` | `${paths:base_key}/verify_rsa_key_1.pem` | Path to the verify (public) key. |
-| `key_type` | `RSA` | Algorithm for `openbadges-keygenerator`: `RSA` (default), `ECC`, or `ED25519`. |
+| `key_type` | `RSA` | Algorithm for `openbadges-keygenerator`: `RSA` (default), `ECC`, or `ED25519`; or, **experimental**, `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` (RFC 9964; OB 3.0 JWT-VC and SD-JWT VC only, verifiers must opt in with `--allow-pq`). See [[Post-Quantum]]. |
 | `proof_format` | `vc-jwt` *(commented)* | OB3 proof format: `vc-jwt` (compact JWT-VC, the default) or `ldp` (embedded W3C Data Integrity proof, `eddsa-rdfc-2022`). `ldp` requires `key_type = ED25519` and the `[ldp]` extra. Overridden by `openbadges-signer -P`. |
 | `status_lists` | `revocation, suspension` *(commented)* | OB3 credential status **opt-in**: purposes to attach to newly signed credentials (subset of `revocation`, `suspension`). Unset: credentials carry no `credentialStatus` (the pre-3.1 behaviour). |
 | `status_size_bits` | `131072` *(commented)* | Bitstring capacity (the W3C minimum by default). Can be grown later; shrinking is rejected. |
 | `status_base` | `https://.../badge_1/` *(commented)* | Public base URL the status lists are served under (`<status_base><purpose>.jwt`). Default: `${issuer:publish_url}badge_N/`. |
 | `status_validity_days` | *(unset)* | OB3, **opt-in**: when set (e.g. `7`–`30`), published status lists carry a `validUntil = now + N days`, and a verifier rejects a stale copy served past that instant (replay protection). Requires republishing (e.g. a cron `openbadges-publish -V 3`) within the window. Unset: lists never expire. |
-| `oid4vci_formats` | `jwt_vc_json` *(commented)* | OID4VCI opt-in: comma-separated subset of `jwt_vc_json`, `vc+sd-jwt`. Unset: the badge is not offered to wallets. `vc+sd-jwt` cannot be combined with `status_lists` and needs `key_type = ED25519` or `ECC`. See [[Issuing to Wallets with OID4VCI]]. |
+| `oid4vci_formats` | `jwt_vc_json` *(commented)* | OID4VCI opt-in: comma-separated subset of `jwt_vc_json`, `vc+sd-jwt`. Unset: the badge is not offered to wallets. `vc+sd-jwt` cannot be combined with `status_lists` and needs `key_type = ED25519` or `ECC` (or, experimentally, an ML-DSA type). See [[Issuing to Wallets with OID4VCI]]. |
 | `oid4vci_key_attestations_required` | `true` *(commented)* | Advertise `key_attestations_required` on this badge's OID4VCI configuration and refuse a wallet key proof that has no `key_attestation` **before** the nonce is spent. Unset (the default, and the spec default): the parameter is omitted and software wallets stay welcome. `true` / `yes` / `1` / `{}` / empty = required, unconstrained; a JSON object is the Appendix D.2 constraint set (`key_storage` / `user_authentication`). See [[Issuing to Wallets with OID4VCI]]. |
 | `mail` | `${paths:base}/badge_1_mail.txt` | Path to the mail template used by `openbadges-signer -M`. |
 
@@ -177,7 +177,7 @@ key_type    = RSA
 
 Notes on behaviour:
 
-- `key_type` is read only by `openbadges-keygenerator`; it is case-insensitive and accepts `RSA`, `ECC`, or `ED25519` (the alias `EDDSA` is also accepted; anything else aborts). At sign/verify time the actual algorithm is detected from the key material itself.
+- `key_type` is read by `openbadges-keygenerator`; it is case-insensitive and accepts `RSA`, `ECC`, or `ED25519` (the alias `EDDSA` is also accepted) and the experimental `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` (also spelled `ML_DSA_65` or `MLDSA65`); anything else aborts. At sign/verify time the actual algorithm is detected from the key material itself. One exception: when any of `key_type`, the private key or the public key is ML-DSA, all three must name the same parameter set and the public key must be the private key's own public half, or loading the badge fails with an error, because for ML-DSA the parameter set is the algorithm. An unset `key_type` counts as the default `RSA` here, so ML-DSA key files need an explicit `key_type = ML-DSA-…` line. An ML-DSA `key_type` is refused for OpenBadges 1.0/2.0 and for `proof_format = ldp`.
 - The image format is decided by `local_image`'s extension (`.svg` or `.png`); any other extension is rejected.
 - `mail` is only required when signing with `-M`. Uncomment it and point it at a template file to enable email delivery.
 - `private_key` / `public_key` must already exist before signing; generate them with `openbadges-keygenerator -g <name>` (see [[Keys and Errors]]).

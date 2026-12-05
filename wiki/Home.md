@@ -23,6 +23,7 @@ All dependencies (pypng, PyJWT[crypto], cryptography, defusedxml) are installed 
 - [[Python API OB3]] — `OpenBadgeCredential`, `OB3Signer`, `OB3Verifier` for OpenBadges 3.0
 - [[Python API OB1]] — legacy `Signer` / `Verifier` / `Badge` (frozen OpenBadges 1.0)
 - [[Security Model]] — algorithm pinning, trusted keys, and hardened parsing
+- [[Post-Quantum]] — experimental ML-DSA (RFC 9964) support: what is and is not implemented
 - [API Reference](https://luisgf.github.io/openbadgeslib/) — full reference generated from the docstrings (pdoc)
 
 ## Version

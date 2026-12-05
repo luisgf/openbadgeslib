@@ -43,7 +43,7 @@ from .ob3 import (  # noqa: F401
 
 # ── Shared utilities ────────────────────────────────────────────────────────────
 # KeyEd25519 is the recommended key type for OB 3.0 / LDP (eddsa-rdfc-2022).
-from .keys import KeyFactory, KeyRSA, KeyECC, KeyEd25519  # noqa: F401
+from .keys import KeyFactory, KeyRSA, KeyECC, KeyEd25519, KeyMLDSA  # noqa: F401
 from .util import __version__  # noqa: F401
 
 # The OB1 legacy name table, shared with openbadgeslib.ob1 (single source,
@@ -126,7 +126,7 @@ __all__ = [
     'OB3Signer', 'OB3Verifier', 'OB3VerificationError',
     'OpenBadgeCredential', 'Achievement', 'Issuer',
     # Keys (KeyEd25519 is the recommended OB 3.0 / LDP key type).
-    'KeyFactory', 'KeyRSA', 'KeyECC', 'KeyEd25519',
+    'KeyFactory', 'KeyRSA', 'KeyECC', 'KeyEd25519', 'KeyMLDSA',
     # Programmatic issue / verify facades. issue_credential_from_conf is the
     # token-returning sibling of issue_from_conf, for delivering a credential
     # over a digital channel (a wallet, an API) rather than as a badge image.

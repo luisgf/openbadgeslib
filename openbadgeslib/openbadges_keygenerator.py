@@ -37,7 +37,8 @@ import sys
 from typing import Any
 
 from .logs import enable_debug_logging
-from .keys import KeyFactory
+from .keys import KeyFactory, is_ml_dsa
+from .errors import GenPrivateKeyError
 from .confparser import read_config_or_exit, resolve_badge_section, resolve_key_type
 from .errors import ConfigError
 from .util import emit_cli_json
@@ -86,8 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('-g', '--genkey', metavar='BADGE',
                         help=("Generate a new key pair for the badge section "
                               "[badge_<BADGE>] (the suffix after 'badge_'). "
-                              "Key type (RSA/ECC/ED25519) is taken from the "
-                              "badge's key_type field; default RSA."))
+                              "Key type (RSA/ECC/ED25519, or the experimental "
+                              "ML-DSA-44/ML-DSA-65/ML-DSA-87) is taken from the "
+                              "badge's key_type field; default RSA. ML-DSA keys "
+                              "sign OB 3.0 JWT-VC only: OB 3.0 section 8.2.3 "
+                              "permits them but they limit interoperability, "
+                              "and they are outside the proof mechanisms the "
+                              "1EdTech conformance test suite covers."))
     return parser
 
 
@@ -145,7 +151,18 @@ def _generate(args: argparse.Namespace) -> dict[str, Any]:
                 key_type.name, issuer_name)
 
     kf = KeyFactory(key_type)
-    priv_key_pem, pub_key_pem = kf.generate_keypair()
+    try:
+        priv_key_pem, pub_key_pem = kf.generate_keypair()
+    except GenPrivateKeyError as exc:
+        # e.g. a cryptography/OpenSSL build without ML-DSA: a clean exit, not a
+        # traceback.
+        sys.exit('[!] Could not generate the %s key: %s' % (key_type.value, exc))
+    if is_ml_dsa(key_type):
+        # stdout, like this CLI's other human notices ('[!] Key file is
+        # present'): under --json, emit_cli_json captures and discards the
+        # human stdout, so the JSON document stays the only output.
+        print('[i] %s is EXPERIMENTAL (RFC 9964): it signs OB 3.0 JWT-VC '
+              'only and verifiers must opt in (--allow-pq).' % key_type.value)
 
     try:
         _write_pem_file(private_key, priv_key_pem, 0o600)

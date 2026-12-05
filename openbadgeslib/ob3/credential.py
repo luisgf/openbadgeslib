@@ -34,6 +34,7 @@ from .._jsonmodel import (
     _iso as _iso, _parse_iso as _parse_iso,
     _as_dict as _as_dict, _require as _require,
 )
+from .._mldsa import MLDSA_ALGS
 
 _VC2_CONTEXT = "https://www.w3.org/ns/credentials/v2"
 
@@ -54,7 +55,11 @@ OB3_CONTEXT = [
 _OB_CONTEXT_RE = re.compile(
     r'^https://purl\.imsglobal\.org/spec/ob/v3p0/context(-\d+\.\d+\.\d+)?\.json$')
 
-_SUPPORTED_ALGORITHMS = {'RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512', 'EdDSA'}
+# The JWS algorithms OB3Signer emits. The ML-DSA ones (RFC 9964) are what OB 3.0
+# §8.2.3 calls "other algorithms": permitted, but limiting interoperability —
+# so they are only ever used when the caller picks them (with an ML-DSA key).
+_CLASSICAL_ALGORITHMS = frozenset({'RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512', 'EdDSA'})
+_SUPPORTED_ALGORITHMS = set(_CLASSICAL_ALGORITHMS | MLDSA_ALGS)
 
 # 1EdTech's published JSON Schema for an AchievementCredential. Issued badges
 # carry a credentialSchema pointing at it (§8, 1EdTechJsonSchemaValidator2019),

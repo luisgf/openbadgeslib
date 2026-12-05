@@ -21,6 +21,11 @@ legacy format, selected with `-V {1,2,3}` (default `3`).
 - Issue and verify OpenBadges 3.0 JWT-VC credentials
 - Bake OB 3.0 credentials (JWT-VC or Data Integrity JSON-LD) into SVG and PNG badge images
 - RSA 2048-bit (RS256), ECC NIST P-256 (ES256), and Ed25519 (EdDSA) key support
+- Experimental: ML-DSA (FIPS 204, RFC 9964) signatures for OB 3.0 JWT-VC and
+  SD-JWT VC, opt-in on both sides (`--allow-pq` to verify); permitted by
+  OB 3.0 section 8.2.3 but limits interoperability, and outside the proof
+  mechanisms the 1EdTech conformance test suite covers — see the
+  [Post-Quantum](https://github.com/luisgf/openbadgeslib/wiki/Post-Quantum) wiki page
 - SHA-256 hashed recipient identity with salt (OB 2.0)
 - Expiration and revocation checking
 - Issuer-side OB 3.0 revocation and suspension: W3C Bitstring Status List

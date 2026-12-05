@@ -355,13 +355,14 @@ def oid4vci_formats(conf: ConfigParser, badge_section: str) -> Tuple[str, ...]:
     None. Opt-in rather than opt-out because listing a badge in the issuer
     metadata publishes its existence and makes it claimable.
 
-    Raises :class:`ConfigError` for an unknown format, or for ``vc+sd-jwt`` on a
-    section with ``key_type = RSA``: SD-JWT VC has no RSA algorithm profile, so
-    that pairing could never issue and the operator should learn about it when
-    the config loads, not when a wallet is waiting.
+    Raises :class:`ConfigError` for an unknown format, or for a format the
+    section's key type cannot sign (e.g. ``vc+sd-jwt`` with ``key_type = RSA``:
+    SD-JWT VC has no RSA algorithm profile), so the operator learns about a
+    pairing that could never issue when the config loads, not when a wallet is
+    waiting.
     """
     from .keys import KeyType
-    from .oid4vci.formats import EC_ONLY_FORMATS, OID4VCI_FORMATS
+    from .oid4vci.formats import OID4VCI_FORMATS, key_type_signs_format
 
     raw = conf[badge_section].get('oid4vci_formats', '')
     formats: List[str] = []
@@ -379,13 +380,19 @@ def oid4vci_formats(conf: ConfigParser, badge_section: str) -> Tuple[str, ...]:
         return ()
 
     key_type = resolve_key_type(conf[badge_section].get('key_type'))
-    if key_type is KeyType.RSA:
-        rsa_incapable = [f for f in formats if f in EC_ONLY_FORMATS]
-        if rsa_incapable:
+    # formats.FORMATS_BY_KEY_TYPE is the one compatibility table (it covers
+    # ML-DSA too); unknown pairings are refused, never assumed.
+    incapable = [f for f in formats if not key_type_signs_format(key_type, f)]
+    if incapable:
+        if key_type is KeyType.RSA:
             raise ConfigError(
                 "[%s] oid4vci_formats includes %s, which cannot be signed with "
                 "an RSA key — use key_type = ED25519 or ECC, or drop that "
-                "format" % (badge_section, ', '.join(rsa_incapable)))
+                "format" % (badge_section, ', '.join(incapable)))
+        raise ConfigError(
+            "[%s] oid4vci_formats includes %s, which cannot be signed with a "
+            "%s key — drop that format or change key_type"
+            % (badge_section, ', '.join(incapable), key_type.value))
     return tuple(formats)
 
 
@@ -446,19 +453,28 @@ DEFAULT_KEY_TYPE = 'RSA'
 def resolve_key_type(name: Optional[str]) -> 'KeyType':
     """Map a config ``key_type`` name to a :class:`~openbadgeslib.keys.KeyType`,
     defaulting to RSA when unset. Accepts RSA / ECC / ED25519 (with EDDSA as an
-    alias), case-insensitively. Raises :class:`ConfigError` for an unknown name.
+    alias) and the experimental ML-DSA-44 / ML-DSA-65 / ML-DSA-87 (also spelled
+    ML_DSA_65 or MLDSA65), case-insensitively. Raises :class:`ConfigError` for
+    an unknown name.
 
     The single home for the mapping the keygenerator used to inline.
     """
-    from .keys import KeyType
+    from .keys import KeyType, ML_DSA_KEY_TYPES
     key = (name or DEFAULT_KEY_TYPE).strip().upper()
     mapping = {'RSA': KeyType.RSA, 'ECC': KeyType.ECC,
                'ED25519': KeyType.ED25519, 'EDDSA': KeyType.ED25519}
+    for kt in ML_DSA_KEY_TYPES:
+        # 'ML-DSA-65' is the RFC 9964 name; accept the spellings an INI author
+        # is likely to type for it too.
+        for spelling in (kt.value, kt.value.replace('-', '_'),
+                         kt.value.replace('-', '')):
+            mapping[spelling] = kt
     try:
         return mapping[key]
     except KeyError:
         raise ConfigError(
-            "Unknown key_type %r (use RSA, ECC, or ED25519)" % key) from None
+            "Unknown key_type %r (use RSA, ECC, ED25519, or the experimental "
+            "ML-DSA-44, ML-DSA-65, ML-DSA-87)" % key) from None
 
 
 @dataclass

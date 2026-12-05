@@ -43,7 +43,7 @@ from ..confparser import (OID4VCIConfig, oid4vci_config, oid4vci_formats,
                           oid4vci_key_attestations_required, resolve_key_type)
 from ..errors import ConfigError
 from ..keys import KeyType
-from .formats import FORMAT_JWT_VC_JSON, FORMAT_SD_JWT_VC
+from .formats import FORMAT_JWT_VC_JSON, FORMAT_SD_JWT_VC, key_type_signs_format
 
 logger = logging.getLogger(__name__)
 
@@ -52,14 +52,22 @@ PRE_AUTHORIZED_GRANT = 'urn:ietf:params:oauth:grant-type:pre-authorized_code'
 
 #: Proof signing algorithms a wallet may use for its key proof. A constant, not
 #: a config value and never read from the request: an issuer that echoes back
-#: whatever algorithm it is offered has no algorithm policy at all.
+#: whatever algorithm it is offered has no algorithm policy at all. It stays
+#: classical even for an ML-DSA badge key: the holder's key is not the
+#: issuer's, and the credential endpoint verifies proofs against
+#: openvc-core's classical allow-list.
 PROOF_SIGNING_ALGS = ('ES256', 'ES384', 'EdDSA')
 
-#: Signing algorithms this issuer can produce, by badge key type.
+#: Signing algorithms this issuer can produce, by badge key type. An ML-DSA
+#: key (EXPERIMENTAL) signs under exactly its own parameter set, a registered
+#: JOSE alg name (RFC 9964), for every format formats.ML_DSA_FORMATS allows.
 _CREDENTIAL_ALGS = {
     KeyType.RSA: ('RS256',),
     KeyType.ECC: ('ES256',),
     KeyType.ED25519: ('EdDSA',),
+    KeyType.ML_DSA_44: ('ML-DSA-44',),
+    KeyType.ML_DSA_65: ('ML-DSA-65',),
+    KeyType.ML_DSA_87: ('ML-DSA-87',),
 }
 
 #: The binding method advertised per format: a did:jwk subject for JWT-VC, a
@@ -227,7 +235,7 @@ def _configuration(conf: configparser.ConfigParser, cfg: OID4VCIConfig,
         # Derived from the configured key type, never by reading the private
         # key: this document is public and must not touch key material.
         'credential_signing_alg_values_supported':
-            list(_CREDENTIAL_ALGS[key_type]),
+            list(credential_signing_algs(key_type, credential_format)),
         'proof_types_supported': {
             'jwt': {'proof_signing_alg_values_supported':
                     list(PROOF_SIGNING_ALGS)},
@@ -251,6 +259,23 @@ def _configuration(conf: configparser.ConfigParser, cfg: OID4VCIConfig,
     if display:
         entry['display'] = [display]
     return entry
+
+
+def credential_signing_algs(key_type: KeyType,
+                            credential_format: str) -> Sequence[str]:
+    """The ``credential_signing_alg_values_supported`` of a badge whose key is
+    *key_type*, for *credential_format*.
+
+    Raises :class:`ConfigError` for a pairing the issuer cannot sign (config
+    loading refuses it first; this is the backstop) and for a key type with no
+    algorithm — never a bare KeyError from a lookup.
+    """
+    algs = _CREDENTIAL_ALGS.get(key_type)
+    if algs is None or not key_type_signs_format(key_type, credential_format):
+        raise ConfigError(
+            'a %s badge key cannot sign the %s format'
+            % (getattr(key_type, 'value', key_type), credential_format))
+    return algs
 
 
 def _issuer_display(conf: configparser.ConfigParser) -> Dict[str, Any]:

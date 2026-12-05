@@ -146,6 +146,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help='OB3 only: when no trusted key is supplied, resolve the '
                              'issuer DID (did:key/did:web) from the token to obtain the '
                              'verification key (did:web requires network access).')
+    parser.add_argument('--allow-pq', action='store_true',
+                        help='OB3 JWT-VC only: accept experimental ML-DSA (RFC 9964) '
+                             'signatures. Without it, an ML-DSA badge is refused. '
+                             'OB 3.0 section 8.2.3 permits ML-DSA but it limits '
+                             'interoperability, and it is outside the proof '
+                             'mechanisms the 1EdTech conformance test suite covers.')
     parser.add_argument('-V', '--ob-version', choices=['1', '2', '3'], default='3',
                         metavar='VERSION',
                         help='OpenBadges specification version: 1 (legacy JWS), '
@@ -201,7 +207,8 @@ def main() -> None:
         for enabled, flag in (
                 (args.check_status, '--check-status'),
                 (args.no_verify_status_list, '--no-verify-status-list'),
-                (args.resolve_did, '--resolve-did')):
+                (args.resolve_did, '--resolve-did'),
+                (args.allow_pq, '--allow-pq')):
             if enabled:
                 _cli_fail(args, '%s applies to OpenBadges 3.0 only (-V 3)'
                           % flag)
@@ -409,7 +416,7 @@ def _verify_ob3(args: argparse.Namespace) -> None:
         file_data, '3', pubkey_pem=pub_pem, resolve_did=args.resolve_did,
         expected_recipient=args.receptor, check_status=args.check_status,
         verify_status_list=not args.no_verify_status_list,
-        image_format=_image_format(args.filein))
+        image_format=_image_format(args.filein), allow_pq=args.allow_pq)
 
     result['proof_format'] = res.proof_format
     # In --resolve-did mode the facade read the issuer DID from the credential;
@@ -424,6 +431,9 @@ def _verify_ob3(args: argparse.Namespace) -> None:
         if not args.json:
             prefix = '[!]' if (res.reason or '').startswith('Unsupported file format') else '[-]'
             print('%s %s' % (prefix, res.reason))
+            if 'allow_pq=True' in (res.reason or ''):
+                print('[i] Re-run with --allow-pq to accept experimental '
+                      'ML-DSA (RFC 9964) signatures.')
         _finish(args, result)
         return
 

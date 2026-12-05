@@ -34,6 +34,24 @@
 # which pulls ``openvc-core``. SD-JWT allows only Ed25519 (EdDSA) and the NIST
 # curves P-256 (ES256) / P-384 (ES384) — RSA is not in its algorithm set.
 #
+# ML-DSA (RFC 9964: ML-DSA-44/65/87, JWK kty "AKP") is an EXPERIMENTAL opt-in on
+# this track. RFC 9901 §9.1 calls the choice of JWS algorithm "an application-
+# specific decision", "including post-quantum algorithms, when they are ready",
+# and SD-JWT VC mandates none. The EUDI profile is narrower: HAIP 1.0 §7 says
+# implementations "MUST, at a minimum, support" ES256; the EUDI ARF (Annex 2,
+# OIA_03) says parties "SHALL only use cryptographic algorithms included in"
+# the ECCG Agreed Cryptographic Mechanisms v2.0, whose §5.2 notes say ML-DSA
+# "shouldn't be used in a standalone way" but "should be combined with a
+# classicaly secure cryptographic mechanism" (preferring ML-DSA-87 or -65).
+# Composite JOSE signatures are still an IETF draft, so a badge signed with
+# ML-DSA alone cannot follow that note, and an ML-DSA-only issuer does not
+# offer the ES256 HAIP requires. Choosing an
+# ML-DSA issuer key is the issuer's opt-in; a verifier opts in with
+# ``verify_badge_sd_jwt(..., allow_pq=True)``. The same opt-in covers an ML-DSA
+# holder key (an AKP ``cnf.jwk`` and its Key Binding JWT), an ML-DSA ``x5c``
+# chain (RFC 9881) and an ML-DSA-signed status-list token, all of which need
+# openvc-core >=1.39.0, the floor of the extra.
+#
 # Revocation on this track is the **IETF OAuth Token Status List** (the JOSE
 # status format SD-JWT VC uses), not the W3C Bitstring Status List the OB 3.0
 # JWT-VC / Data Integrity tracks use — see ``issue_badge_sd_jwt(status=…)``.
@@ -49,10 +67,11 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Union, cast
 
 from .credential import OpenBadgeCredential
 from .._jsonmodel import _parse_iso
-from .._jws.utils import base64url_decode
+from .._jws.utils import base64url_decode, from_json
 from ..errors import LibOpenBadgesException, UnknownKeyType
+from .._mldsa import MLDSA_ALGS, PRIVATE_KEY_TYPES, public_key_from_akp_jwk
 from ..keys import (
-    KeyType, detect_key_type, ec_curve_from_pem, public_jwk_from_pem)
+    KeyType, detect_key_type, ec_curve_from_pem, is_ml_dsa, public_jwk_from_pem)
 from ..util import CLOCK_SKEW_LEEWAY, download_file
 
 # A vct (Verifiable Credential Type) for Open Badges expressed as SD-JWT VC.
@@ -93,10 +112,27 @@ _PRIVATE_JWK_MEMBERS = ("d", "k", "p", "q", "dp", "dq", "qi", "oth", "priv")
 
 # The key types a cnf.jwk may name: the asymmetric ones (RFC 7800 §3.2 wants a
 # public key there). "oct" is a shared secret, whether or not it shows its "k".
-_HOLDER_JWK_KTYS = ("EC", "OKP", "RSA")
+# "AKP" (RFC 9964) is the EXPERIMENTAL ML-DSA holder key; it is checked apart.
+_CLASSICAL_HOLDER_JWK_KTYS = ("EC", "OKP", "RSA")
+_HOLDER_JWK_KTYS = _CLASSICAL_HOLDER_JWK_KTYS + ("AKP",)
 
 _INSTALL_HINT = (
     "SD-JWT VC support needs the [eudi] extra: pip install openbadgeslib[eudi]")
+
+# Why a verifier refuses an ML-DSA issuer key unless it asked for one: see the
+# module header. Formatted with the key's parameter set.
+_PQ_OPT_IN_REQUIRED = (
+    "the issuer key is %s (ML-DSA, RFC 9964): post-quantum SD-JWT VC is "
+    "EXPERIMENTAL and not EUDI/HAIP-conformant on its own, so it is refused by "
+    "default; pass allow_pq=True to opt in")
+_PQ_KB_OPT_IN_REQUIRED = (
+    "the Key Binding JWT is signed with %s (ML-DSA, RFC 9964): post-quantum "
+    "holder binding is EXPERIMENTAL, so it is refused by default; pass "
+    "allow_pq=True to opt in")
+_PQ_STATUS_OPT_IN_REQUIRED = (
+    "the status-list key is %s (ML-DSA, RFC 9964): a post-quantum status-list "
+    "token is EXPERIMENTAL, so it is refused by default; pass allow_pq=True to "
+    "opt in")
 
 
 class EudiError(LibOpenBadgesException):
@@ -112,6 +148,42 @@ def _require_openvc() -> Any:
     except ImportError as exc:
         raise EudiError(_INSTALL_HINT) from exc
     return Ed25519SigningKey, P256SigningKey, P384SigningKey, SdJwtVcProofSuite
+
+
+def _require_openvc_mldsa() -> Any:
+    """Import openvc-core's ML-DSA signing key, or raise with a hint.
+
+    Separate from :func:`_require_openvc` so a classical-only install never
+    needs it; ``MLDSASigningKey`` (in ``openvc.keys``) is what lets the suite
+    sign under an ML-DSA alg."""
+    try:
+        from openvc.keys import MLDSASigningKey
+    except ImportError as exc:
+        raise EudiError(
+            "%s (an openvc-core with openvc.keys.MLDSASigningKey for ML-DSA)"
+            % _INSTALL_HINT) from exc
+    return MLDSASigningKey
+
+
+def _mldsa_signing_key(privkey_pem: Any, kid: str, alg: str) -> Any:
+    """An openvc ``MLDSASigningKey`` for an ML-DSA private PEM.
+
+    openvc builds the key from its 32-byte seed (the only private form RFC 9964
+    defines), so the seed is read out of the PEM rather than the PEM handed
+    over. A PEM that holds no seed (an expanded-key-only encoding) cannot
+    produce one and is refused."""
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    MLDSASigningKey = _require_openvc_mldsa()
+    data = privkey_pem.encode("ascii") if isinstance(privkey_pem, str) else privkey_pem
+    try:
+        key = load_pem_private_key(data, password=None)
+        if not isinstance(key, PRIVATE_KEY_TYPES):
+            raise ValueError("not an ML-DSA private key")
+        return MLDSASigningKey.from_seed(key.private_bytes_raw(), kid, alg=alg)
+    except Exception as exc:
+        raise EudiError(
+            "cannot use this %s key for SD-JWT VC (it must be an unencrypted "
+            "private key PEM that carries the 32-byte seed): %s" % (alg, exc)) from exc
 
 
 def _require_openvc_status() -> Any:
@@ -134,7 +206,9 @@ def _signing_key(privkey_pem: Any, kid: str) -> Any:
     """Build the openvc SigningKey matching the PEM's key type / curve.
 
     Ed25519 -> EdDSA; NIST P-256 -> ES256; NIST P-384 -> ES384. The ECDSA
-    curve is read from the key itself, since it fixes the JOSE algorithm.
+    curve is read from the key itself, since it fixes the JOSE algorithm. An
+    ML-DSA key -> its own parameter set (ML-DSA-44/65/87): experimental, see
+    the module header.
     """
     Ed25519SigningKey, P256SigningKey, P384SigningKey, _ = _require_openvc()
     try:
@@ -155,10 +229,11 @@ def _signing_key(privkey_pem: Any, kid: str) -> Any:
         raise EudiError(
             "SD-JWT VC over ECDSA needs a NIST P-256 (ES256) or P-384 (ES384) "
             "key; got curve %r." % curve)
+    if is_ml_dsa(key_type):
+        return _mldsa_signing_key(privkey_pem, kid, cast(str, key_type.value))
     raise EudiError(
-        "SD-JWT VC allows only Ed25519 (EdDSA) or NIST P-256/P-384 (ES256/"
-        "ES384) keys; got %s (RSA is not in the SD-JWT algorithm set)."
-        % key_type.value)
+        "SD-JWT VC allows only Ed25519 (EdDSA), NIST P-256/P-384 (ES256/ES384) "
+        "or, experimentally, ML-DSA-44/65/87 keys; got %s." % key_type.value)
 
 
 def badge_to_sd_jwt_claims(credential: OpenBadgeCredential) -> dict[str, Any]:
@@ -408,6 +483,21 @@ def badge_credential_configuration(
     passes its own name, logo and locales. *signing_alg_values* defaults to
     ``ES256``, the algorithm HAIP pins for EUDI wallets.
 
+    An issuer that signs with an ML-DSA key (the experimental opt-in, see the
+    module header) advertises that key's parameter set — e.g.
+    ``signing_alg_values=("ML-DSA-65",)`` — since one ML-DSA key signs under
+    exactly one alg. These are registered JWS algorithm names, which is what
+    OpenID4VCI's ``credential_signing_alg_values_supported`` asks for, but such
+    an entry alone does not offer ES256, which HAIP 1.0 §7 says implementations
+    "MUST, at a minimum, support". Holder key proofs
+    stay classical whatever the issuer signs with: when
+    *proof_signing_alg_values* is not given it defaults to the non-ML-DSA
+    entries of *signing_alg_values*, or ``ES256`` when ML-DSA entries were all
+    there was (with no ML-DSA entry it is *signing_alg_values* as given), and an
+    ML-DSA alg passed in it raises :class:`EudiError` — the credential
+    endpoint of this library verifies wallet key proofs against the classical
+    algorithms only.
+
     *key_attestations_required* is omitted by default, and that default is
     normative rather than conservative: OpenID4VCI 1.0 §12.2.4 says the parameter
     "MUST NOT be present in the metadata" unless the issuer requires a key
@@ -435,7 +525,33 @@ def badge_credential_configuration(
     you must match that deployment, nest them yourself — it is a pure dict.
     """
     algs = list(signing_alg_values)
-    proof_algs = list(proof_signing_alg_values) if proof_signing_alg_values is not None else algs
+    if proof_signing_alg_values is not None:
+        proof_algs = list(proof_signing_alg_values)
+        pq_proofs = sorted(a for a in proof_algs if _is_mldsa_alg(a))
+        if pq_proofs:
+            raise EudiError(
+                "proof_signing_alg_values names %s, but wallet key proofs are "
+                "verified against classical algorithms only (ES256, ES384, "
+                "EdDSA): an ML-DSA key proof would never be accepted"
+                % ", ".join(pq_proofs))
+    else:
+        # The holder's key is not the issuer's: an ML-DSA issuer key says nothing
+        # about what a wallet can prove possession with, so it is not copied.
+        # Without an ML-DSA entry this is the earlier behaviour unchanged (the
+        # signing algs as given, an empty list included); ES256 fills in only
+        # when dropping the ML-DSA entries left nothing to advertise.
+        classical = [a for a in algs if not _is_mldsa_alg(a)]
+        if len(classical) == len(algs):
+            proof_algs = algs
+        else:
+            # Filtering is new (ML-DSA) behaviour, so it may be strict: what it
+            # copies to the holder's side has to be an alg name it could judge.
+            odd = sorted({type(a).__name__ for a in classical if not isinstance(a, str)})
+            if odd:
+                raise EudiError(
+                    "signing_alg_values entries must be JOSE alg names (strings), "
+                    "got %s" % ", ".join(odd))
+            proof_algs = classical or ["ES256"]
     proof_jwt: dict[str, Any] = {"proof_signing_alg_values_supported": proof_algs}
     if key_attestations_required is not None:
         proof_jwt["key_attestations_required"] = _key_attestations_required(
@@ -464,6 +580,13 @@ def badge_credential_configuration(
     if scope is not None:
         configuration["scope"] = scope
     return configuration
+
+
+def _is_mldsa_alg(value: Any) -> bool:
+    """True for an ML-DSA JOSE alg name. Anything that is not a string is not
+    one — and is passed through as before rather than hashed into a TypeError,
+    since these lists were never type-checked element by element."""
+    return isinstance(value, str) and value in MLDSA_ALGS
 
 
 def _timestamp(value: Any, name: str) -> datetime:
@@ -558,6 +681,24 @@ def _public_holder_jwk(holder_jwk: Any) -> dict[str, Any]:
         raise EudiError(
             "holder_jwk has an unsupported kty; cnf.jwk must be an asymmetric "
             "public key (kty %s)" % ", ".join(_HOLDER_JWK_KTYS))
+    if kty == "AKP":
+        # EXPERIMENTAL ML-DSA holder key. RFC 9964 makes "alg" a REQUIRED part
+        # of the key and fixes the length of "pub" per parameter set; a key
+        # that does not load is refused here, not bound into a credential that
+        # no Key Binding JWT could then be verified against.
+        try:
+            public_key_from_akp_jwk(holder_jwk)
+        except Exception as exc:
+            raise EudiError(
+                "holder_jwk is not a valid RFC 9964 AKP public key: %s" % exc) from exc
+    elif "pub" in holder_jwk:
+        # "pub" is the AKP (RFC 9964 §4) public key member, never one of an EC,
+        # OKP or RSA key. A classical cnf.jwk carrying it could be read as an
+        # ML-DSA key by a verifier that keys off the proof's alg, not the kty
+        # ("priv" is already refused above as a private member).
+        raise EudiError(
+            "holder_jwk of kty %s carries the AKP member 'pub'; a holder JWK "
+            "must contain only members of its own key type" % kty)
     return dict(holder_jwk)
 
 
@@ -582,7 +723,21 @@ def issue_badge_sd_jwt(
     naming one raises :class:`EudiError`, because a holder could withhold it
     undetected (an expired badge would present as one with no expiry). Pass
     *holder_jwk* to bind the credential to a holder key (``cnf``) for a later
-    Key-Binding presentation. Ed25519, P-256 or P-384 keys only.
+    Key-Binding presentation. Ed25519, P-256 or P-384 keys — or, as an
+    EXPERIMENTAL opt-in, an ML-DSA-44/65/87 key (RFC 9964).
+
+    POST-QUANTUM: an ML-DSA *privkey_pem* signs the issuer JWT under that key's
+    parameter set (``alg: ML-DSA-65`` …); passing one is the issuer's opt-in.
+    Such a badge verifies only for a verifier that opts in too
+    (``verify_badge_sd_jwt(..., allow_pq=True)``), and it is outside the
+    EUDI/HAIP profile (see the module header for what those documents say).
+    *x5c* may then carry an ML-DSA chain (RFC 9881), which a verifier accepts
+    only with ``allow_pq=True`` as well. *holder_jwk* may be an ML-DSA key too
+    (an RFC 9964 ``AKP`` public JWK, with its REQUIRED ``alg``), whatever the
+    issuer key is; a presentation made with it likewise verifies only under
+    ``allow_pq=True``. *status* is allowed, and the status-list token it
+    points at may be signed with either kind of key (see
+    :func:`status_list_token_resolver`).
 
     HOLDER KEY: *holder_jwk* is signed into the credential as ``cnf.jwk`` exactly
     as given and travels with it, so it must be the holder's **public** JWK
@@ -665,6 +820,7 @@ def issue_badge_sd_jwt(
     status_claim = _status_claim(status) if status is not None else None
     _, _, _, SdJwtVcProofSuite = _require_openvc()
     signing_key = _signing_key(privkey_pem, kid or ("%s#key-1" % credential.issuer.id))
+    post_quantum = signing_key.alg in MLDSA_ALGS
     claims = badge_to_sd_jwt_claims(credential)
     if vct_integrity is not None:
         claims["vct#integrity"] = vct_integrity
@@ -679,8 +835,12 @@ def issue_badge_sd_jwt(
     # "status" is never made selectively disclosable, whatever the caller passed
     # in *disclosable* — see the docstring.
     present = [name for name in requested if name in claims and name != "status"]
+    # allow_pq only for an ML-DSA key — choosing one is the issuer's explicit
+    # opt-in. A classical key keeps the default suite, whose allow-list has no
+    # ML-DSA in it at all.
+    suite = SdJwtVcProofSuite(allow_pq=True) if post_quantum else SdJwtVcProofSuite()
     try:
-        return cast(str, SdJwtVcProofSuite().issue(
+        return cast(str, suite.issue(
             claims, signing_key=signing_key, disclosable=present, vct=vct,
             holder_jwk=cnf_jwk, x5c=x5c))
     except EudiError:
@@ -694,6 +854,7 @@ def status_list_token_resolver(
     pubkey_pem: Union[str, bytes],
     download: Optional[Callable[[str], bytes]] = None,
     leeway_s: int = 60,
+    allow_pq: bool = False,
 ) -> Callable[[str], dict[str, Any]]:
     """Build the ``resolve_status_list_token`` callable :func:`verify_badge_sd_jwt`
     takes: fetch the status-list token at a URI and **verify** it with
@@ -711,7 +872,20 @@ def status_list_token_resolver(
     signs the status list is a trust decision (typically the badge issuer's own
     key, as ``openbadges-publish`` does for the Bitstring track). Writing your
     own is fine — it must return the verified token's claims dict.
+
+    *pubkey_pem* is a classical key (Ed25519, P-256, P-384) or, as an
+    EXPERIMENTAL opt-in, an ML-DSA-44/65/87 one (RFC 9964). An ML-DSA key
+    raises :class:`EudiError` here unless *allow_pq* is ``True`` (exactly
+    ``True`` or ``False``; anything else raises). With a classical key the flag
+    widens nothing: an ML-DSA-signed token is still refused. The token is built
+    with openvc-core's ``build_status_list_token(..., allow_pq=True)``.
     """
+    if type(allow_pq) is not bool:
+        raise EudiError("allow_pq must be True or False, got %s"
+                        % type(allow_pq).__name__)
+    pq_alg = _pinned_mldsa_alg(pubkey_pem)
+    if pq_alg is not None and not allow_pq:
+        raise EudiError(_PQ_STATUS_OPT_IN_REQUIRED % pq_alg)
     # The delegate validates this too (a whole number of seconds, 0 to 86400,
     # from openvc-core 1.35.0; older releases clamped or took any number, so an
     # infinite leeway made an expired list verify). Fail when the resolver is
@@ -730,12 +904,33 @@ def status_list_token_resolver(
         raw = fetch(uri)
         token = (raw.decode("ascii").strip() if isinstance(raw, bytes)
                  else str(raw).strip())
+        # The widened allow-list only for an ML-DSA pinned key, and then only
+        # for that key's own parameter set (checked before any crypto).
+        widen: dict[str, Any] = {}
+        if pq_alg is not None:
+            _require_status_token_alg(token, pq_alg)
+            widen["allow_pq"] = True
         claims: dict[str, Any] = verify_status_list_token(
             token, public_key_jwk=public_jwk_from_pem(pubkey_pem),
-            expected_uri=uri, leeway_s=leeway_s)
+            expected_uri=uri, leeway_s=leeway_s, **widen)
         return claims
 
     return resolve
+
+
+def _require_status_token_alg(token: str, alg: str) -> None:
+    """Refuse, before any crypto, a status-list token whose ``alg`` is not
+    *alg* — the pinned ML-DSA key's own parameter set (RFC 9964)."""
+    try:
+        header = from_json(base64url_decode(token.split(".", 1)[0]))
+    except (ValueError, TypeError) as exc:
+        raise EudiError("could not parse the status-list token header: %s" % exc) from exc
+    found = header.get("alg") if isinstance(header, dict) else None
+    if found != alg:
+        shown = found if isinstance(found, str) and len(found) <= 32 else "(not a JOSE alg)"
+        raise EudiError(
+            "the status-list token is signed with alg %s but the pinned key is %s"
+            % (shown, alg))
 
 
 def _check_sd_jwt_status(claims: Mapping[str, Any], *, require_status: bool,
@@ -831,6 +1026,7 @@ def verify_badge_sd_jwt(
     x5c_trust_anchors: Any = None,
     require_status: bool = False,
     resolve_status_list_token: Any = None,
+    allow_pq: bool = False,
 ) -> Any:
     """Verify a badge SD-JWT VC (issuer form or a holder presentation).
 
@@ -905,28 +1101,80 @@ def verify_badge_sd_jwt(
       own revocation signalling) — do not assume this call applies it. This gap
       is pinned by a regression test so a future openvc-core that adds revocation
       is caught by the floor/latest drift job (#236).
+
+    Post-quantum (ML-DSA, RFC 9964) — EXPERIMENTAL, opt-in
+    -----------------------------------------------------
+    A pinned *pubkey_pem* that is an ML-DSA-44/65/87 key raises
+    :class:`EudiError` unless *allow_pq* is ``True`` (exactly ``True`` or
+    ``False``; anything else raises), before openvc-core does any crypto. With
+    the opt-in, the issuer JWT's ``alg`` must be that key's own parameter set
+    (an ``ML-DSA-44`` token pinned to an ``ML-DSA-65`` key is refused before any
+    crypto).
+
+    Holder binding to an ML-DSA key is under the same flag: a Key Binding JWT
+    whose ``alg`` is an ML-DSA one is refused before any crypto without it,
+    whatever the issuer key is. With it, the KB-JWT must verify against an
+    ``AKP`` ``cnf.jwk`` whose ``alg`` is the KB-JWT's own (and a classical
+    KB-JWT against a classical ``cnf.jwk``).
+
+    A classical pinned key still refuses, before any crypto, an issuer JWT
+    signed with an ML-DSA alg — *allow_pq* never widens what the pinned key
+    itself may verify. ML-DSA alone is outside the EUDI/HAIP profile (see the
+    module header).
+
+    On the *x5c_trust_anchors* path the flag is handed to openvc-core
+    (``VerificationPolicy.allow_pq``): without it an ML-DSA certificate
+    anywhere in the chain is refused before path validation; with it an
+    ML-DSA chain (RFC 9881) is validated and the leaf key verifies the badge.
     """
+    if type(allow_pq) is not bool:
+        # type(), not isinstance() or truthiness: a config string "false" is
+        # truthy, and the opt-in must be an explicit True.
+        raise EudiError("allow_pq must be True or False, got %s"
+                        % type(allow_pq).__name__)
     if x5c_trust_anchors is not None:
         return _verify_sd_jwt_x5c(
             token, x5c_trust_anchors, expected_vct=expected_vct,
             audience=audience, nonce=nonce,
             require_key_binding=require_key_binding,
             require_status=require_status,
-            resolve_status_list_token=resolve_status_list_token)
+            resolve_status_list_token=resolve_status_list_token,
+            allow_pq=allow_pq)
     if pubkey_pem is None:
         raise EudiError(
             "verify_badge_sd_jwt needs either pubkey_pem (pin the issuer's key) "
             "or x5c_trust_anchors (eIDAS X.509 / EU Trusted List trust)")
     _, _, _, SdJwtVcProofSuite = _require_openvc()
+    pq_alg = _pinned_mldsa_alg(pubkey_pem)
+    if pq_alg is not None:
+        if not allow_pq:
+            raise EudiError(_PQ_OPT_IN_REQUIRED % pq_alg)
+        _require_issuer_alg(token, pq_alg)
+    else:
+        _refuse_mldsa_issuer_alg(token)
+    kb_alg = _key_binding_alg(token)
+    pq_kb = kb_alg in MLDSA_ALGS
+    if pq_kb and not allow_pq:
+        raise EudiError(_PQ_KB_OPT_IN_REQUIRED % kb_alg)
+    # The widened suite only when something ML-DSA is to be verified and the
+    # caller opted in: otherwise the default allow-list has no ML-DSA in it.
+    suite = (SdJwtVcProofSuite(allow_pq=True) if pq_alg is not None or pq_kb
+             else SdJwtVcProofSuite())
     try:
         public_key_jwk = public_jwk_from_pem(pubkey_pem)
-        verified = SdJwtVcProofSuite().verify(
+        verified = suite.verify(
             token, public_key_jwk=public_key_jwk, audience=audience, nonce=nonce,
             require_key_binding=require_key_binding, expected_vct=expected_vct)
     except EudiError:
         raise
     except Exception as exc:
         raise EudiError("SD-JWT VC badge verification failed: %s" % exc) from exc
+    if verified.key_bound and (pq_alg is not None or pq_kb):
+        # The widened suite allow-lists ML-DSA for the KB-JWT. openvc-core
+        # >=1.39.0 binds an AKP key to the KB-JWT's alg; this holds the same
+        # line here, so the family of the key the holder proof was checked
+        # against is never left to the delegate alone.
+        _check_key_binding_family(verified.confirmation, kb_alg)
     _check_validity_window(verified.claims)
     # The suite verifies the signature and the disclosures but has no status
     # stage (the delegate does status one layer up, in verify_credential — which
@@ -936,12 +1184,111 @@ def verify_badge_sd_jwt(
     return verified
 
 
+def _pinned_mldsa_alg(pubkey_pem: Any) -> Optional[str]:
+    """The ML-DSA alg of a pinned issuer key, or None for any other key.
+
+    A PEM that cannot be read is not judged here: openvc-core's verify reports
+    it, exactly as before ML-DSA existed."""
+    try:
+        key_type = detect_key_type(pubkey_pem)
+    except Exception:
+        return None
+    return key_type.value if is_ml_dsa(key_type) else None
+
+
+def _require_issuer_alg(token: Any, alg: str) -> None:
+    """Refuse, before any crypto, an issuer JWT whose ``alg`` is not *alg*.
+
+    An ML-DSA key verifies under exactly one parameter set (RFC 9964), and a
+    token that names another one is not this key's signature whatever the
+    bytes say — refusing here keeps the outcome from depending on how the
+    backend reacts to a public key of the wrong size."""
+    if not isinstance(token, str):
+        raise EudiError("an SD-JWT VC must be a string, got %s" % type(token).__name__)
+    found = _issuer_jwt_header(token).get("alg")
+    if found != alg:
+        shown = found if isinstance(found, str) and len(found) <= 32 else "(not a JOSE alg)"
+        raise EudiError(
+            "the issuer JWT is signed with alg %s but the pinned key is %s"
+            % (shown, alg))
+
+
+def _refuse_mldsa_issuer_alg(token: Any) -> None:
+    """Refuse, before any crypto, an ML-DSA-signed issuer JWT when the pinned
+    key is a classical one: it is not that key's signature, and the widened
+    suite (in use when the holder key is ML-DSA) must not be asked."""
+    if not isinstance(token, str):
+        return      # the suite reports it, as it always has
+    found = _issuer_jwt_header(token).get("alg")
+    if isinstance(found, str) and found in MLDSA_ALGS:
+        raise EudiError(
+            "the issuer JWT is signed with alg %s but the pinned key is a "
+            "classical one" % found)
+
+
+def _key_binding_alg(token: Any) -> Optional[str]:
+    """The ``alg`` of the token's Key Binding JWT, or None when it has none.
+
+    Read before any crypto, to decide whether the ML-DSA opt-in is needed.
+    The KB-JWT is the last ``~``-separated segment (RFC 9901 §4); an empty
+    one means there is none. Its header is read with the strict decoders, and
+    anything that is not a JSON object with a string ``alg`` is refused: an
+    unreadable header cannot be shown to be classical."""
+    if not isinstance(token, str):
+        return None
+    kb_jwt = token.rsplit("~", 1)[-1] if "~" in token else ""
+    if not kb_jwt:
+        return None
+    try:
+        header = from_json(base64url_decode(kb_jwt.split(".", 1)[0]))
+    except (ValueError, TypeError) as exc:
+        raise EudiError("could not parse the Key Binding JWT header: %s" % exc) from exc
+    alg = header.get("alg") if isinstance(header, dict) else None
+    if not isinstance(alg, str):
+        raise EudiError("the Key Binding JWT header has no string alg")
+    return alg
+
+
+def _check_key_binding_family(cnf: Any, kb_alg: Optional[str]) -> None:
+    """After verification: the ``cnf.jwk`` the Key Binding JWT was checked
+    against is of the family its ``alg`` names.
+
+    An ML-DSA KB-JWT needs an RFC 9964 ``AKP`` key whose REQUIRED ``alg`` is
+    the KB-JWT's own; a classical KB-JWT needs a classical key that carries no
+    AKP ``pub``."""
+    cnf_jwk = cnf.get("jwk") if isinstance(cnf, Mapping) else None
+    if not isinstance(cnf_jwk, Mapping):
+        raise EudiError("the Key Binding JWT was verified but cnf.jwk is not a JWK")
+    if kb_alg in MLDSA_ALGS:
+        try:
+            public_key_from_akp_jwk(cnf_jwk, expected_alg=kb_alg)
+        except Exception as exc:
+            raise EudiError(
+                "the Key Binding JWT is signed with %s, but cnf.jwk is not an "
+                "RFC 9964 AKP key for that algorithm: %s" % (kb_alg, exc)) from exc
+    elif cnf_jwk.get("kty") not in _CLASSICAL_HOLDER_JWK_KTYS or "pub" in cnf_jwk:
+        raise EudiError(
+            "the Key Binding JWT is signed with a classical algorithm, but "
+            "cnf.jwk is not a classical key (kty %s)"
+            % ", ".join(_CLASSICAL_HOLDER_JWK_KTYS))
+
+
 def _issuer_jwt_has_x5c(token: str) -> bool:
     """True if the SD-JWT's issuer JWT carries a non-empty ``x5c`` header.
 
+    A parse failure fails closed (raises :class:`EudiError`), since we then
+    cannot confirm an ``x5c``.
+    """
+    return bool(_issuer_jwt_header(token).get("x5c"))
+
+
+def _issuer_jwt_header(token: str) -> dict[str, Any]:
+    """The (unverified) JOSE header of the SD-JWT's issuer JWT, or {} when it
+    is not a JSON object.
+
     The issuer JWT is the segment before the first ``~``; its JOSE header is the
-    first ``.``-separated part, base64url-encoded JSON. A parse failure fails
-    closed (raises :class:`EudiError`), since we then cannot confirm an ``x5c``.
+    first ``.``-separated part, base64url-encoded JSON. A parse failure raises
+    :class:`EudiError`.
     """
     header_b64 = token.split("~", 1)[0].split(".", 1)[0]
     try:
@@ -951,14 +1298,15 @@ def _issuer_jwt_has_x5c(token: str) -> bool:
         # decoder's stack; it is not a ValueError and must not escape raw.
         raise EudiError(
             "could not parse the SD-JWT issuer JWT header: %s" % exc) from exc
-    return bool(isinstance(header, dict) and header.get("x5c"))
+    return header if isinstance(header, dict) else {}
 
 
 def _verify_sd_jwt_x5c(token: str, x5c_trust_anchors: Any, *,
                        expected_vct: Optional[str], audience: Optional[str],
                        nonce: Optional[str], require_key_binding: bool,
                        require_status: bool = False,
-                       resolve_status_list_token: Any = None) -> Any:
+                       resolve_status_list_token: Any = None,
+                       allow_pq: bool = False) -> Any:
     """Verify a badge SD-JWT whose issuer JWT carries an ``x5c`` chain against
     *x5c_trust_anchors* (X.509 roots), via openvc-core's ``verify_credential``
     pipeline — which path-validates the chain and binds it to ``iss`` before
@@ -998,7 +1346,8 @@ def _verify_sd_jwt_x5c(token: str, x5c_trust_anchors: Any, *,
             "key resolution, which would bypass the X.509 trust anchors")
     policy = VerificationPolicy(
         expected_vct=expected_vct, audience=audience, nonce=nonce,
-        require_key_binding=require_key_binding, require_status=require_status)
+        require_key_binding=require_key_binding, require_status=require_status,
+        allow_pq=allow_pq)
     try:
         result = verify_credential(
             token, policy=policy, x5c_trust_anchors=x5c_trust_anchors,

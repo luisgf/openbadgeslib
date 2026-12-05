@@ -58,7 +58,7 @@ from .errors import (BadgeImgFormatUnsupported, ErrorSigningFile,
 # Re-export explicitly (X as X) so mypy --strict treats the historical
 # `from openbadgeslib.issue import IssuanceError` path as a real public export.
 from .errors import IssuanceError as IssuanceError
-from .keys import KeyType, alg_for_key_type, detect_key_type
+from .keys import KeyType, alg_for_key_type, detect_key_type, is_ml_dsa
 from .badge_model import Badge, BadgeImgType
 from .util import normalize_recipient_id
 
@@ -252,6 +252,14 @@ def _issue_ob2(conf: configparser.ConfigParser, badge: str, recipient: str,
     assert (badge_obj.json_url is not None and badge_obj.key_type is not None
             and badge_obj.image is not None and badge_obj.privkey_pem is not None)
 
+    if is_ml_dsa(badge_obj.key_type):
+        # Same pattern as the OB1 CLI's Ed25519 refusal: RFC 9964 defines
+        # ML-DSA for JOSE/JWT-VC, and the OB 2.0 JWS profile lists no such alg.
+        raise IssuanceError(
+            "[%s] uses %s: ML-DSA (RFC 9964) is supported for OpenBadges 3.0 "
+            "JWT-VC only (-V 3), not OpenBadges 2.0"
+            % (badge, badge_obj.key_type.value))
+
     # Recipient: hashed email + a fresh random salt.
     salt = os.urandom(16).hex()
     recipient_obj = IdentityObject.create(recipient, salt=salt)
@@ -370,6 +378,13 @@ def _ob3_setup(conf: configparser.ConfigParser, badge: str, badge_obj: Badge,
     # create_from_conf always populates these from the badge config section.
     assert badge_obj.privkey_pem is not None and badge_obj.image is not None
     key_type = detect_key_type(badge_obj.privkey_pem)
+    if proof_format == 'ldp' and is_ml_dsa(key_type):
+        # Refuse here, before a status-list slot is reserved or anything is
+        # signed; _issue_ob3_ldp keeps the same rule as the backstop.
+        raise IssuanceError(
+            "--proof-format ldp (eddsa-rdfc-2022) requires an Ed25519 key; "
+            "[%s] uses %s, and ML-DSA (RFC 9964) is supported for the vc-jwt "
+            "proof format only" % (badge, key_type.value))
 
     return _Ob3Context(issuer, achievement, issuer_id, status_conf,
                        proof_format, key_type)

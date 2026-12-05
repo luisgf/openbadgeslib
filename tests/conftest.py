@@ -84,6 +84,61 @@ def ed25519_pub_pem(ed25519_keypair):
     return ed25519_keypair[1]
 
 
+# ML-DSA (RFC 9964) keypairs, generated in-session like Ed25519. Each skips when
+# the cryptography backend lacks ML-DSA (a build against OpenSSL < 3.5).
+def _mldsa_keypair(key_type_name):
+    from openbadgeslib._mldsa import mldsa_available
+    from openbadgeslib.keys import KeyMLDSA, KeyType
+    if not mldsa_available():
+        pytest.skip('cryptography backend has no ML-DSA support')
+    return KeyMLDSA(KeyType[key_type_name]).generate_keypair()  # (priv_pem, pub_pem)
+
+
+@pytest.fixture(scope='session')
+def mldsa44_keypair():
+    return _mldsa_keypair('ML_DSA_44')
+
+
+@pytest.fixture(scope='session')
+def mldsa44_priv_pem(mldsa44_keypair):
+    return mldsa44_keypair[0]
+
+
+@pytest.fixture(scope='session')
+def mldsa44_pub_pem(mldsa44_keypair):
+    return mldsa44_keypair[1]
+
+
+@pytest.fixture(scope='session')
+def mldsa65_keypair():
+    return _mldsa_keypair('ML_DSA_65')
+
+
+@pytest.fixture(scope='session')
+def mldsa65_priv_pem(mldsa65_keypair):
+    return mldsa65_keypair[0]
+
+
+@pytest.fixture(scope='session')
+def mldsa65_pub_pem(mldsa65_keypair):
+    return mldsa65_keypair[1]
+
+
+@pytest.fixture(scope='session')
+def mldsa87_keypair():
+    return _mldsa_keypair('ML_DSA_87')
+
+
+@pytest.fixture(scope='session')
+def mldsa87_priv_pem(mldsa87_keypair):
+    return mldsa87_keypair[0]
+
+
+@pytest.fixture(scope='session')
+def mldsa87_pub_pem(mldsa87_keypair):
+    return mldsa87_keypair[1]
+
+
 # ── raw image bytes ────────────────────────────────────────────────────────────
 
 @pytest.fixture(scope='session')
