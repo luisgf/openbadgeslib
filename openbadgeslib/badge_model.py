@@ -36,10 +36,74 @@ import os
 from enum import Enum
 from typing import Any, Optional, Union
 
-from .keys import KeyType, detect_key_type
+from .keys import KeyType, detect_key_type, is_ml_dsa
 from .errors import (BadgeImgFormatUnsupported, ErrorParsingFile,
                      UnknownKeyType, PrivateKeyReadError, PublicKeyReadError)
 from .util import download_file
+
+
+def _check_ml_dsa_key_choice(badge: str, section: Any, pub_type: KeyType,
+                             privkey_pem: bytes, pubkey_pem: bytes) -> None:
+    """Refuse a badge section whose ML-DSA use is not one consistent choice.
+
+    The OB2 signer takes its algorithm from the public key's type, but the OB3
+    signer derives it from the PRIVATE key, and the config's ``key_type`` is
+    only a name: none of the three is authoritative for every path. For the
+    classical families that was always tolerated (an ED25519 name over RSA keys
+    signs RS256, as on every earlier release, and callers rely on it). An
+    ML-DSA parameter set, though, IS the algorithm and is experimental, so it
+    must be an explicit, consistent choice: when any of the declared name (an
+    unset name meaning the documented RSA default), the private key or the
+    public key is ML-DSA, all three must agree and the public key must be the
+    private key's own public half, or a different algorithm or key than the
+    operator configured and published would sign the badge.
+
+    Every issuing entry point (single, batch, the CLI and OID4VCI's
+    ``issue_credential_from_conf``) builds its Badge through
+    ``create_from_conf``, so checking here covers them all before any signing.
+    """
+    from .confparser import resolve_key_type
+    from .errors import ConfigError, LibOpenBadgesException
+    from .keys import _load_private_pem, _load_public_pem, _public_pem
+
+    declared = section.get('key_type')
+    try:
+        declared_type: Optional[KeyType] = resolve_key_type(declared)
+    except ConfigError:
+        # An unknown name was ignored on every earlier release; it still is for
+        # classical keys, but it cannot stand for an ML-DSA choice (below).
+        declared_type = None
+    try:
+        priv_type: Optional[KeyType] = detect_key_type(privkey_pem)
+    except LibOpenBadgesException:
+        # Unreadable: Badge.__init__ reports it with its usual message.
+        priv_type = None
+
+    if not any(is_ml_dsa(t) for t in (declared_type, priv_type, pub_type)):
+        return      # classical-vs-classical: lenient, exactly as before
+
+    if declared_type is not pub_type or priv_type is not pub_type:
+        def _name(kt: Optional[KeyType]) -> str:
+            return kt.value if kt is not None else 'unreadable'
+        hint = ('set key_type = %s' % pub_type.value
+                if priv_type is pub_type and is_ml_dsa(pub_type)
+                else 'set key_type to the key files\' type and use a matching '
+                     'key pair')
+        raise ConfigError(
+            "[%s] key_type = %s, but the private key %s holds %s and the "
+            "public key %s holds %s: an ML-DSA key must be an explicit, "
+            "matching choice, so %s"
+            % (badge, declared if declared else '(unset, default RSA)',
+               section['private_key'], _name(priv_type),
+               section['public_key'], _name(pub_type), hint))
+
+    # Same types: the public key must also be the private key's own half, or
+    # the published (did.json / verify.pem) key would not verify the badge.
+    if (_public_pem(_load_private_pem(privkey_pem).public_key())
+            != _public_pem(_load_public_pem(pubkey_pem))):
+        raise ConfigError(
+            "[%s] the public key %s is not the public half of the private key "
+            "%s" % (badge, section['public_key'], section['private_key']))
 
 
 class BadgeImgType(Enum):
@@ -80,10 +144,13 @@ class Badge():
         # pycryptodome/python-ecdsa; all three families now share cryptography's
         # unambiguous PEM loaders (the #167 port), producing cryptography key
         # objects that the JWS layer serialises via keys.key_to_pem.
-        if self.key_type in (KeyType.RSA, KeyType.ECC, KeyType.ED25519):
+        # ML-DSA keys load through the same loaders (cryptography >= the ML-DSA
+        # release); whether a given OB version may USE one is the signer's call.
+        if (self.key_type in (KeyType.RSA, KeyType.ECC, KeyType.ED25519)
+                or is_ml_dsa(self.key_type)):
             from cryptography.hazmat.primitives.serialization import (
                 load_pem_private_key, load_pem_public_key)
-            label = self.key_type.name
+            label = self.key_type.name if self.key_type else ''
             if self.pubkey_pem:
                 try:
                     pub_pem = self.pubkey_pem.encode('utf-8') \
@@ -137,6 +204,9 @@ class Badge():
                 % (section['public_key'], exc)) from exc
 
         key_type = detect_key_type(pubkey_pem)
+
+        _check_ml_dsa_key_choice(badge, section, key_type, privkey_pem,
+                                 pubkey_pem)
 
         img_path = os.path.join(conf['paths']['base_image'], section['local_image'])
         if not os.path.isfile(img_path):

@@ -63,17 +63,18 @@ class PublishError(LibOpenBadgesException):
 
 class PublicKeyRefused(PublishError):
     """A badge's configured ``public_key`` file was read and is not a key that
-    may be published: it holds private key material, it is not an RSA, EC or
-    Ed25519 public key, or it is not the public half of the badge's
-    ``private_key``. The message names the file and the reason, never the
-    file's contents."""
+    may be published: it holds private key material, it is not an RSA, EC,
+    Ed25519 or (OB3 only) ML-DSA public key, or it is not the public half of
+    the badge's ``private_key``. The message names the file and the reason,
+    never the file's contents."""
 
     def __init__(self, message: str) -> None:
         super().__init__(message, cli_exit=1)
 
 
 def load_publishable_public_key(public_key_path: str,
-                                private_key_path: Optional[str] = None
+                                private_key_path: Optional[str] = None,
+                                *, allow_ml_dsa: bool = False
                                 ) -> bytes:
     """Read a badge's ``public_key`` file and return the PEM to publish.
 
@@ -86,7 +87,11 @@ def load_publishable_public_key(public_key_path: str,
       * a file with ``PRIVATE KEY`` anywhere in it is refused before it is
         parsed (a public block followed by a private one would parse);
       * it must load as an RSA, EC or Ed25519 public key (any PEM flavour
-        ``cryptography`` reads, PKCS#1 ``RSA PUBLIC KEY`` included);
+        ``cryptography`` reads, PKCS#1 ``RSA PUBLIC KEY`` included) or, with
+        *allow_ml_dsa*, an ML-DSA (FIPS 204) one. Only the OB3 path passes
+        it: OB3 publishes the key as an RFC 9964 AKP JWK in did.json, while
+        OpenBadges 1.0/2.0 define no ML-DSA signature at all, so an ML-DSA
+        ``verify.pem`` there would name a key nothing could verify with;
       * when *private_key_path* names a readable private key, the public key
         must be its public half. A missing or unloadable private key (the
         publishing host need not hold it) leaves nothing to compare against,
@@ -100,6 +105,7 @@ def load_publishable_public_key(public_key_path: str,
     from cryptography.hazmat.primitives.asymmetric import ec, rsa
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
         Ed25519PublicKey)
+    from .. import _mldsa
     from ..keys import _load_private_pem, _load_public_pem, _public_pem
 
     with open(public_key_path, 'rb') as f:
@@ -115,11 +121,19 @@ def load_publishable_public_key(public_key_path: str,
         raise PublicKeyRefused(
             'public_key file %s is not a public key and was not published '
             '(%s)' % (public_key_path, exc)) from exc
-    if not isinstance(key, (rsa.RSAPublicKey, ec.EllipticCurvePublicKey,
-                            Ed25519PublicKey)):
+    if isinstance(key, _mldsa.PUBLIC_KEY_TYPES):
+        if not allow_ml_dsa:
+            raise PublicKeyRefused(
+                'public_key file %s is an ML-DSA public key, which only '
+                'OpenBadges 3.0 (-V 3) publishes; it was not published'
+                % public_key_path)
+    elif not isinstance(key, (rsa.RSAPublicKey, ec.EllipticCurvePublicKey,
+                              Ed25519PublicKey)):
         raise PublicKeyRefused(
-            'public_key file %s is not an RSA, EC or Ed25519 public key and '
-            'was not published' % public_key_path)
+            'public_key file %s is not an %s public key and was not '
+            'published' % (public_key_path,
+                           'RSA, EC, Ed25519 or ML-DSA' if allow_ml_dsa
+                           else 'RSA, EC or Ed25519'))
     pem = _public_pem(key)
 
     if private_key_path:
@@ -486,8 +500,12 @@ def publish_ob3(conf: configparser.ConfigParser, output: str, *,
     methods = []
     for name in status_confs:
         try:
+            # ML-DSA is accepted here only: did.json carries it as an RFC
+            # 9964 AKP publicKeyJwk (public_jwk_from_pem), and the status
+            # lists below are signed with its RFC 9964 alg.
             public_pem = load_publishable_public_key(
-                conf[name]['public_key'], conf[name].get('private_key'))
+                conf[name]['public_key'], conf[name].get('private_key'),
+                allow_ml_dsa=True)
             methods.append((name, public_jwk_from_pem(public_pem)))
             public_pems[name] = public_pem
         except PublicKeyRefused as exc:

@@ -29,7 +29,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 
 from ..errors import ErrorSigningFile, BadgeImgFormatUnsupported
 from ..util import md5_string, sha1_string, __version__
-from ..keys import alg_for_key_type
+from ..keys import alg_for_key_type, is_ml_dsa
 from .badge import BadgeSigned, BadgeType, BadgeImgType, Assertion
 from .. import baking
 
@@ -77,6 +77,11 @@ class Signer():
     def generate_jws(self, badge: BadgeSigned) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """ Generate the JWS Payload using an BadgeSigned Object as input """
 
+        if is_ml_dsa(badge.source.key_type):
+            # ML-DSA is not defined for OB 1.0 JWS (RFC 9964 covers OB 3.0
+            # JWT-VC only); refuse with a typed error before any crypto.
+            raise ErrorSigningFile(
+                'ML-DSA keys are not supported for OpenBadges 1.0')
         jose_header = {'alg': alg_for_key_type(badge.source.key_type)}
 
         # All this data MUST be a Str string in order to be converted to json properly.

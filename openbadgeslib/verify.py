@@ -84,7 +84,8 @@ def verify_badge(data: bytes, ob_version: str = '3', *,
                  check_status: bool = False,
                  verify_status_list: bool = True,
                  download: Any = None,
-                 image_format: Optional[str] = None) -> VerifyResult:
+                 image_format: Optional[str] = None,
+                 allow_pq: bool = False) -> VerifyResult:
     """Verify a baked badge image and return a :class:`VerifyResult`.
 
     ``data`` is the raw SVG/PNG bytes (the format is auto-detected from the
@@ -103,11 +104,16 @@ def verify_badge(data: bytes, ob_version: str = '3', *,
     HostedBadge is anchored by its scope-checked HTTPS retrieval. Returns a
     :class:`VerifyResult`; raises ``ValueError`` only for an unsupported
     ``ob_version``.
+
+    ``allow_pq`` (keyword-only, must be exactly a bool) opts an OB3 JWT-VC
+    verification into the experimental ML-DSA (RFC 9964) algorithms; without
+    it an ML-DSA issuer key is refused with a clear reason. It has no effect on
+    OB 2.0 (no ML-DSA there) or on Data Integrity credentials (Ed25519 only).
     """
     if ob_version == '3':
         return _verify_ob3(data, pubkey_pem, resolve_did, expected_recipient,
                            check_status, verify_status_list, download,
-                           image_format)
+                           image_format, allow_pq)
     if ob_version == '2':
         return _verify_ob2(data, pubkey_pem, expected_recipient, image_format)
     raise ValueError(
@@ -201,9 +207,12 @@ def _verify_ob2(data: bytes, pubkey_pem: Optional[Union[str, bytes]],
             reason='Could not extract OB2 token: %s' % exc)
 
     # check_revocation=True mirrors the CLI pipeline; a HostedBadge additionally
-    # fetches its id and issuer to anchor trust.
-    verifier = OB2Verifier(pubkey_pem=pubkey_pem)
+    # fetches its id and issuer to anchor trust. The verifier is built inside
+    # the try: its constructor refuses an unusable trusted key (an ML-DSA one,
+    # an unsupported type) with OB2VerificationError, and that is a failed
+    # verification like any other, not an exception out of the facade.
     try:
+        verifier = OB2Verifier(pubkey_pem=pubkey_pem)
         assertion = verifier.verify(token, expected_recipient=expected_recipient,
                                     check_revocation=True)
     except OB2VerificationError as exc:
@@ -227,10 +236,19 @@ def _verify_ob2(data: bytes, pubkey_pem: Optional[Union[str, bytes]],
 def _verify_ob3(data: bytes, pubkey_pem: Optional[Union[str, bytes]],
                 resolve_did: bool, expected_recipient: Optional[str],
                 check_status: bool, verify_status_list: bool, download: Any,
-                image_format: Optional[str]) -> VerifyResult:
+                image_format: Optional[str],
+                allow_pq: bool = False) -> VerifyResult:
     """Verify OpenBadges 3.0 (JWT-VC or Data Integrity)."""
     from .ob3 import OB3LdpVerifier, OB3VerificationError, OB3Verifier
     from .errors import ErrorParsingFile
+
+    if type(allow_pq) is not bool:
+        # Checked here too, so a truthy non-bool is refused for an LDP badge
+        # (which never builds an OB3Verifier) exactly as for a JWT-VC.
+        return VerifyResult(
+            ob_version='3', valid=False, trusted=False,
+            recipient=expected_recipient,
+            reason='allow_pq must be a bool, got %s' % type(allow_pq).__name__)
 
     if pubkey_pem is None and not resolve_did:
         return VerifyResult(
@@ -268,7 +286,7 @@ def _verify_ob3(data: bytes, pubkey_pem: Optional[Union[str, bytes]],
         verifier: Any
         if pubkey_pem is not None:
             verifier = (OB3LdpVerifier(pubkey_pem=pubkey_pem) if is_ldp
-                        else OB3Verifier(pubkey_pem=pubkey_pem))
+                        else OB3Verifier(pubkey_pem=pubkey_pem, allow_pq=allow_pq))
         else:
             issuer_did = (issuer_did_from_document(token) if is_ldp
                           else issuer_did_from_token(token))
@@ -278,7 +296,8 @@ def _verify_ob3(data: bytes, pubkey_pem: Optional[Union[str, bytes]],
             trusted = issuer_did.startswith('did:web:')
             verifier = (OB3LdpVerifier.for_issuer_did(issuer_did, download=download)
                         if is_ldp
-                        else OB3Verifier.for_issuer_did(issuer_did, download=download))
+                        else OB3Verifier.for_issuer_did(
+                            issuer_did, download=download, allow_pq=allow_pq))
         credential = verifier.verify(
             token, expected_recipient=expected_recipient,
             check_status=check_status, verify_status_list=verify_status_list,

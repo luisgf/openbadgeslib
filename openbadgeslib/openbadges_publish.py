@@ -573,7 +573,9 @@ def _load_badge_public_keys(conf: configparser.ConfigParser,
     Each ``public_key`` goes through
     :func:`openbadgeslib.ob3.publish.load_publishable_public_key`, the one
     check the three publish paths share: the file must be an RSA, EC or
-    Ed25519 public key, must hold no private key material, and must be the
+    Ed25519 public key (an ML-DSA key is refused here: OpenBadges 1.0/2.0
+    define no ML-DSA signature, only the OB3 path publishes one), must hold
+    no private key material, and must be the
     public half of the badge's ``private_key`` when that one is readable. The
     configured file is never copied into the published tree (#337). The
     caller runs this before creating the output directory, so one bad badge

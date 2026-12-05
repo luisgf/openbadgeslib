@@ -33,6 +33,12 @@
 #              names (see OB3Verifier / pem_for_kid), for multi-key issuers.
 #              The identifier is validated before it becomes a URL and the
 #              document must carry the DID as its 'id' (see _did_web_url).
+#              A publicKeyJwk may be OKP, EC, RSA or an RFC 9964 AKP (ML-DSA)
+#              key. ML-DSA has no published did:key/Multikey encoding, so it
+#              is reachable through publicKeyJwk only. An AKP JWK is carried
+#              there as-is: JsonWebKey2020 predates AKP and its suite document
+#              lists only OKP, EC and RSA key types, and no document
+#              specifically defines AKP for that verification-method type.
 #
 # Trust note: did:key needs no external trust (the key is the identifier).
 # did:web is only as trustworthy as the host's DNS and TLS. Neither is a
@@ -44,12 +50,15 @@ import re
 
 from typing import Any, Optional, Sequence, Tuple, cast
 
+from cryptography.exceptions import UnsupportedAlgorithm as _CryptoUnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization as _serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from jwt.algorithms import OKPAlgorithm, ECAlgorithm, RSAAlgorithm
 
 from .verifier import OB3VerificationError
+from .. import _mldsa
+from ..errors import PublicKeyReadError
 from .._safejson import loads as _loads_untrusted
 from .._safejson import nested_deeper_than as _nested_deeper_than
 from ..util import download_file
@@ -171,7 +180,14 @@ def multikey_from_pem(pubkey_pem: Any) -> str:
     """
     if isinstance(pubkey_pem, str):
         pubkey_pem = pubkey_pem.encode('utf-8')
-    pub = _serialization.load_pem_public_key(pubkey_pem)
+    try:
+        pub = _serialization.load_pem_public_key(pubkey_pem)
+    except _CryptoUnsupportedAlgorithm as exc:
+        # cryptography >= 47 raises this (not a ValueError) for a key type the
+        # backend cannot load — e.g. ML-DSA without OpenSSL 3.5. It is an
+        # unsupported key all the same, so the documented ValueError.
+        raise ValueError('cannot load this public key for a multikey encoding: %s'
+                         % exc) from exc
     if isinstance(pub, Ed25519PublicKey):
         prefixed = _write_varint(_MULTICODEC_ED25519_PUB) + pub.public_bytes(
             _serialization.Encoding.Raw, _serialization.PublicFormat.Raw)
@@ -180,6 +196,15 @@ def multikey_from_pem(pubkey_pem: Any) -> str:
         prefixed = _write_varint(_MULTICODEC_P256_PUB) + pub.public_bytes(
             _serialization.Encoding.X962,
             _serialization.PublicFormat.CompressedPoint)
+    elif isinstance(pub, _mldsa.PUBLIC_KEY_TYPES):
+        # Named separately so the refusal says why: no published spec gives
+        # ML-DSA a did:key / Multikey encoding (the did:key method lists no
+        # post-quantum key type, and the ML-DSA multicodec entries are still
+        # drafts). Publish an ML-DSA key as an RFC 9964 AKP publicKeyJwk in a
+        # did:web document, or wrap it in a did:jwk, instead.
+        raise ValueError('ML-DSA has no published did:key / Multikey '
+                         'encoding; publish it as an RFC 9964 AKP JWK '
+                         '(did:web publicKeyJwk or did:jwk) instead')
     else:
         raise ValueError('multikey encoding supports Ed25519 and NIST P-256 '
                          'public keys, got %s' % type(pub).__name__)
@@ -191,7 +216,7 @@ def did_key_from_pem(pubkey_pem: Any) -> str:
 
     Self-certifying: the key IS the identifier, so resolving the returned DID
     with :func:`resolve_did` yields the same key back. Raises ValueError for
-    unsupported key types.
+    unsupported key types, ML-DSA included (see :func:`multikey_from_pem`).
     """
     return 'did:key:' + multikey_from_pem(pubkey_pem)
 
@@ -221,7 +246,9 @@ def did_jwk_from_jwk(jwk: Any) -> str:
     The JWK is serialised canonically (sorted keys, no whitespace) and
     base64url-encoded without padding, so the same key always yields the same
     DID. Raises ValueError if *jwk* is not a JSON object, carries a private-key
-    member, has no ``kty``, or is not JSON-serialisable.
+    member (``priv``, the ML-DSA seed, included), has no ``kty``, is an RFC
+    9964 AKP (ML-DSA) JWK that does not load as a public key, or is not
+    JSON-serialisable.
     """
     if not isinstance(jwk, dict):
         raise ValueError('did:jwk needs a JWK object, got %s'
@@ -233,6 +260,16 @@ def did_jwk_from_jwk(jwk: Any) -> str:
             'material (%s)' % ', '.join(leaked))
     if not jwk.get('kty'):
         raise ValueError('did:jwk needs a JWK with a kty member')
+    if jwk.get('kty') == 'AKP':
+        # An AKP JWK is only interpretable through its alg (RFC 9964 §3), and
+        # the DID published from it is permanent: a key whose alg, pub length
+        # or encoding is wrong would yield an identifier no verifier can ever
+        # resolve to a key. Validate with the strict loader DID resolution
+        # uses, so a did:jwk is only minted for a key that will load back.
+        try:
+            _mldsa.public_key_from_akp_jwk(jwk)
+        except PublicKeyReadError as exc:
+            raise ValueError('invalid AKP JWK for did:jwk: %s' % exc) from exc
     try:
         encoded = json.dumps(jwk, sort_keys=True, separators=(',', ':'),
                              ensure_ascii=False).encode('utf-8')
@@ -522,6 +559,11 @@ def build_did_document(did: str,
     key most verifications need should come first. A JWT that carries a ``kid``
     naming a specific method (``#fragment``) is verified against that method
     regardless of position (see :func:`pem_for_kid`).
+
+    Every method is typed ``JsonWebKey2020`` with the JWK as given. For an
+    RFC 9964 AKP (ML-DSA) JWK that is the JWK carried as-is in
+    ``publicKeyJwk``: no document specifically defines AKP for this
+    verification-method type, whose suite lists only OKP, EC and RSA.
     """
     if not verification_methods:
         raise ValueError('a DID document needs at least one verification '
@@ -617,6 +659,11 @@ def _jwk_to_pem(jwk: dict[str, Any]) -> bytes:
             key = ECAlgorithm.from_jwk(jwk_json)
         elif kty == 'RSA':
             key = RSAAlgorithm.from_jwk(jwk_json)
+        elif kty == 'AKP':
+            # RFC 9964 ML-DSA public key. Resolution only parses it: whether an
+            # ML-DSA key may verify anything is the verifier's decision, made
+            # from the key type before any signature check.
+            key = _mldsa.public_key_from_akp_jwk(jwk)
         else:
             raise OB3VerificationError("unsupported JWK kty: %r" % (kty,))
     except OB3VerificationError:

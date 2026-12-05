@@ -29,6 +29,7 @@
 # ``key_to_pem`` now takes only ``cryptography`` key objects and PEM bytes/str.
 
 from typing import Any, Optional, Tuple, Union, cast
+from . import _mldsa
 from .errors import (
     GenPrivateKeyError, PrivateKeyReadError, PublicKeyReadError, UnknownKeyType)
 from cryptography.exceptions import UnsupportedAlgorithm
@@ -48,13 +49,28 @@ from enum import Enum
 _PEM_LOAD_ERRORS = (ValueError, TypeError, UnsupportedAlgorithm)
 
 
+def _unloadable_mldsa_message(data: Union[str, bytes]) -> Optional[str]:
+    """The reason to give for a private PEM that failed to load but names an
+    ML-DSA algorithm: cryptography reads only the seed form (see KeyMLDSA)."""
+    alg = _mldsa.pkcs8_mldsa_alg(data)
+    # Without ML-DSA in the backend even a seed-form key fails to load, and
+    # cryptography's own message ("not supported by this backend") is the
+    # right one then.
+    if alg is None or not _mldsa.mldsa_available():
+        return None
+    return ('this %s PKCS#8 private key could not be loaded: only the seed-form '
+            'ML-DSA PKCS#8 private key (the form RFC 9881 §6 recommends) is '
+            'supported, not the expandedKey or both forms' % alg)
+
+
 def _load_private_pem(data: bytes) -> Any:
     """Load a private key PEM, mapping any load failure to PrivateKeyReadError."""
     try:
         return _crypto_serialization.load_pem_private_key(data, password=None)
     except _PEM_LOAD_ERRORS as exc:
+        reason = _unloadable_mldsa_message(data)
         raise PrivateKeyReadError(
-            'Unable to read private key PEM: %s' % exc) from exc
+            'Unable to read private key PEM: %s' % (reason or exc)) from exc
 
 
 def _load_public_pem(data: bytes) -> Any:
@@ -70,9 +86,24 @@ class KeyType(Enum):
     RSA = 'RSA 2048'
     ECC = 'ECC NIST256p'
     ED25519 = 'Ed25519'
+    # ML-DSA (FIPS 204) parameter sets; each value is the RFC 9964 JOSE alg
+    # name, because for ML-DSA the parameter set *is* the algorithm — one key
+    # signs under exactly one alg.
+    ML_DSA_44 = 'ML-DSA-44'
+    ML_DSA_65 = 'ML-DSA-65'
+    ML_DSA_87 = 'ML-DSA-87'
 
 
-def KeyFactory(key_type: 'KeyType' = KeyType.RSA) -> 'Union[KeyRSA, KeyECC, KeyEd25519]':
+ML_DSA_KEY_TYPES: frozenset[KeyType] = frozenset(
+    {KeyType.ML_DSA_44, KeyType.ML_DSA_65, KeyType.ML_DSA_87})
+
+
+def is_ml_dsa(key_type: object) -> bool:
+    """True for the three ML-DSA KeyType members (any other value: False)."""
+    return key_type in ML_DSA_KEY_TYPES
+
+
+def KeyFactory(key_type: 'KeyType' = KeyType.RSA) -> 'Union[KeyRSA, KeyECC, KeyEd25519, KeyMLDSA]':
     """ Key Factory Object, Return a Given object type passing a name
         to the constructor. """
     if key_type == KeyType.ECC:
@@ -81,6 +112,8 @@ def KeyFactory(key_type: 'KeyType' = KeyType.RSA) -> 'Union[KeyRSA, KeyECC, KeyE
         return KeyRSA()
     if key_type == KeyType.ED25519:
         return KeyEd25519()
+    if is_ml_dsa(key_type):
+        return KeyMLDSA(key_type)
     else:
         raise UnknownKeyType()
 
@@ -233,6 +266,74 @@ class KeyEd25519(KeyBase):
         return _public_pem(self.pub_key)
 
 
+class KeyMLDSA(KeyBase):
+    """ML-DSA (FIPS 204) key class for one parameter set, backed by
+    ``cryptography``.
+
+    ``KeyMLDSA(KeyType.ML_DSA_65)``. The private PEM is unencrypted PKCS#8 in
+    the 32-byte seed form (RFC 9881 §6 RECOMMENDED, and the only private form
+    RFC 9964 §4 defines for JOSE); the public PEM is SubjectPublicKeyInfo.
+    RFC 9881 §6 also allows the expandedKey and both forms; ``cryptography``
+    loads only the seed form, so the other two are refused, with an error
+    that says so (they are not parsed here).
+    Reading a PEM of another parameter set is refused (UnknownKeyType), as is
+    reading a non-ML-DSA PEM: a KeyMLDSA must never carry a key of a different
+    alg than the one it was built for.
+    """
+
+    def __init__(self, key_type: 'KeyType') -> None:
+        if not is_ml_dsa(key_type):
+            raise UnknownKeyType('Not an ML-DSA key type: %r' % (key_type,))
+        self.key_type = key_type
+        self._alg: str = key_type.value
+        super().__init__()
+
+    def generate_keypair(self) -> Tuple[bytes, bytes]:
+        """ Generate an ML-DSA keypair, returning PEM (private, public). """
+        try:
+            self.priv_key = _mldsa.PRIVATE_KEY_CLASSES[self._alg].generate()
+        except UnsupportedAlgorithm as exc:
+            # A cryptography built against an OpenSSL without ML-DSA (< 3.5)
+            # imports the module but refuses every operation.
+            raise GenPrivateKeyError(
+                'Unable to generate an %s key: %s' % (self._alg, exc)) from exc
+        self.pub_key = self.priv_key.public_key()
+        return self.get_priv_key_pem(), self.get_pub_key_pem()
+
+    def read_private_key(self, key_pem: Optional[Union[str, bytes]] = None) -> None:
+        """ Read the private key from param in PEM format """
+        if key_pem is None:
+            raise UnknownKeyType('No %s private key PEM provided' % self._alg)
+        key = _load_private_pem(_pem_bytes(key_pem))
+        if not isinstance(key, _mldsa.PRIVATE_KEY_CLASSES[self._alg]):
+            raise UnknownKeyType('PEM is not an %s private key' % self._alg)
+        self.priv_key = key
+
+    def read_public_key(self, key_pem: Optional[Union[str, bytes]] = None) -> None:
+        """ Read the public key from param in PEM format """
+        if key_pem is None:
+            raise UnknownKeyType('No %s public key PEM provided' % self._alg)
+        key = _load_public_pem(_pem_bytes(key_pem))
+        if not isinstance(key, _mldsa.PUBLIC_KEY_CLASSES[self._alg]):
+            raise UnknownKeyType('PEM is not an %s public key' % self._alg)
+        self.pub_key = key
+
+    def get_priv_key_pem(self) -> bytes:
+        return _pkcs8_pem(self.priv_key)
+
+    def get_pub_key_pem(self) -> bytes:
+        return _public_pem(self.pub_key)
+
+
+def _pkcs8_pem(key: Any) -> bytes:
+    """Serialise a private key to an unencrypted PKCS#8 ``PRIVATE KEY`` PEM
+    (for ML-DSA, ``cryptography`` emits the seed-only form)."""
+    return cast(bytes, key.private_bytes(
+        _crypto_serialization.Encoding.PEM,
+        _crypto_serialization.PrivateFormat.PKCS8,
+        _crypto_serialization.NoEncryption()))
+
+
 def alg_for_key_type(key_type: 'KeyType') -> str:
     """Return the JWS algorithm the library signs with for a given key type."""
     if key_type is KeyType.RSA:
@@ -241,6 +342,8 @@ def alg_for_key_type(key_type: 'KeyType') -> str:
         return 'ES256'
     if key_type is KeyType.ED25519:
         return 'EdDSA'
+    if is_ml_dsa(key_type):
+        return cast(str, key_type.value)      # the RFC 9964 alg name
     raise UnknownKeyType('No signing algorithm for key type: %r' % (key_type,))
 
 
@@ -267,6 +370,10 @@ def key_to_pem(key: Any) -> Union[str, bytes]:
             _crypto_serialization.NoEncryption())
     if isinstance(key, Ed25519PublicKey):
         return _public_pem(key)
+    if isinstance(key, _mldsa.PRIVATE_KEY_TYPES):
+        return _pkcs8_pem(key)
+    if isinstance(key, _mldsa.PUBLIC_KEY_TYPES):
+        return _public_pem(key)
     raise UnknownKeyType('Unsupported key object type: %r' % type(key))
 
 
@@ -287,6 +394,9 @@ def public_jwk_from_pem(pubkey_pem: Union[str, bytes]) -> dict[str, Any]:
             jwk_json = ECAlgorithm.to_jwk(pub)
         elif isinstance(pub, Ed25519PublicKey):
             jwk_json = OKPAlgorithm.to_jwk(pub)
+        elif isinstance(pub, _mldsa.PUBLIC_KEY_TYPES):
+            # RFC 9964 AKP public JWK; PyJWT has no ML-DSA serialiser.
+            return dict(_mldsa.akp_public_jwk(pub))
         else:
             raise PublicKeyReadError(
                 'unsupported public key type: %r' % type(pub))
@@ -326,7 +436,8 @@ def detect_key_type(pem_data: Union[str, bytes]) -> 'KeyType':
     Accepts a public or private PEM and distinguishes Ed25519/RSA/EC by the
     loaded key's concrete type — cryptography's loaders are unambiguous, unlike
     the old python-ecdsa loader which accepted an Ed25519 PEM as an EC key and
-    forced the wrong (ES*) algorithm family.
+    forced the wrong (ES*) algorithm family. An ML-DSA key maps to the KeyType
+    of its own parameter set (ML_DSA_44/65/87).
     """
     data = _pem_bytes(pem_data)
     key: Any = None
@@ -343,4 +454,10 @@ def detect_key_type(pem_data: Union[str, bytes]) -> 'KeyType':
         return KeyType.RSA
     if isinstance(key, (ec.EllipticCurvePrivateKey, ec.EllipticCurvePublicKey)):
         return KeyType.ECC
+    mldsa_alg = _mldsa.mldsa_alg_of(key)
+    if mldsa_alg is not None:
+        return KeyType(mldsa_alg)
+    reason = _unloadable_mldsa_message(data) if key is None else None
+    if reason is not None:
+        raise UnknownKeyType('Unable to guess Key type: %s' % reason)
     raise UnknownKeyType('Unable to guess Key type')

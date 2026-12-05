@@ -4,6 +4,67 @@ OpenBadgesLib - Changelog
 Newest first. Dates are ISO 8601 (YYYY-MM-DD).
 
 
+* v4.7.0 - unreleased
+
+  - feat(ob3): EXPERIMENTAL ML-DSA (FIPS 204) signatures for OB 3.0 JWT-VC and
+    SD-JWT VC, as RFC 9964 defines them for JOSE: `alg` ML-DSA-44, ML-DSA-65
+    and ML-DSA-87 (public keys of 1312, 1952 and 2592 bytes, signatures of
+    2420, 3309 and 4627 bytes), pure ML-DSA with an empty context string, and
+    the `AKP` JWK key type for the public key. Needs a `cryptography` built
+    with ML-DSA support (official wheels since 48.0.0; the floor is already
+    50). PyJWT has no ML-DSA, so the algorithms are registered on a private
+    PyJWT instance; PyJWT's global registry is not touched.
+    Issuing opts in by choosing the key type: `key_type = ML-DSA-65` (or -44,
+    -87) in a badge section, `KeyFactory(KeyType.ML_DSA_65)` (new `KeyMLDSA`)
+    or `OB3Signer(privkey_pem, algorithm='ML-DSA-65')`. Key files are an
+    unencrypted PKCS#8 PEM in the seed form (RFC 9881 section 6) and a
+    SubjectPublicKeyInfo PEM. It covers JWT-VC issue and verify (baked SVG
+    and PNG included), the Bitstring Status List credential signed with the
+    badge key, did:web documents (the key is published as an `AKP`
+    `publicKeyJwk`), did:jwk, SD-JWT VC issue and verify through openvc-core,
+    and the `credential_signing_alg_values_supported` of the OID4VCI issuer
+    metadata. `openbadges-publish` keeps the did:web document's keys in
+    config order. Tokens carry no `kid`, so, as for classical keys, a did:web
+    issuer with several badge keys has only the first-listed one verify
+    through DID resolution; verify the others with their key file.
+    Verifying requires an explicit opt-in, checked before any signature work:
+    `allow_pq=True` (exactly a bool) on `OB3Verifier`,
+    `OB3Verifier.for_issuer_did`, `verify_endorsement_jwt`,
+    `check_credential_status`, `verify_badge` and `verify_badge_sd_jwt`, and
+    `--allow-pq` on `openbadges-verifier`. Without it an ML-DSA key is
+    refused with `OB3VerificationError` (`EudiError` for SD-JWT VC), and an
+    ML-DSA key pins only its own parameter set. It changes nothing for RSA,
+    EC and Ed25519 keys.
+    Not implemented, on purpose: the W3C Data Integrity post-quantum
+    cryptosuites (`mldsa44-rdfc-2024`, ...), a First Public Working Draft
+    (2026-06-16) that calls itself experimental and does not state the
+    signing variant or context, so `proof_format = ldp` stays Ed25519-only;
+    did:key / Multikey for ML-DSA (did:key lists no post-quantum key type and
+    the multicodec code points are drafts); SLH-DSA, FN-DSA and composite
+    ML-DSA + ECDSA JOSE signatures (drafts, or not in `cryptography`); and
+    OpenBadges 1.0 / 2.0, where ML-DSA keys are refused. OID4VCI wallet key
+    proofs stay classical (ES256, ES384, EdDSA).
+    SD-JWT VC also takes, under the same opt-in, an ML-DSA `x5c` chain
+    (RFC 9881; `verify_badge_sd_jwt(..., x5c_trust_anchors=..., allow_pq=True)`),
+    an ML-DSA-signed IETF Token Status List
+    (`status_list_token_resolver(..., allow_pq=True)`) and an ML-DSA holder
+    key (an RFC 9964 `AKP` `holder_jwk`; its Key Binding JWT is refused
+    before any crypto without `allow_pq=True`).
+    The `[eudi]`, `[ldp-sd]` and `[oid4vci]` extras now need
+    openvc-core >= 1.39.0 (was 1.35.0): that release adds the opt-in those
+    three paths use and binds an ML-DSA key to the token's `alg`.
+    Interoperability: OB 3.0 section 8.2.3 makes RS256 the minimum and says
+    other algorithms are permitted but limit interoperability, and section 8
+    requires a proof mechanism the 1EdTech conformance test suite supports
+    to pass its tests (the Implementation Guide names RS256 JWT and EdDSA
+    Data Integrity), so ML-DSA is permitted but outside the proof mechanisms
+    that suite covers. HAIP 1.0 requires ES256, and
+    the EUDI ARF (ECCG Agreed Cryptographic Mechanisms v2.0) recommends
+    ML-DSA combined with a classical mechanism, so a standalone ML-DSA
+    SD-JWT VC is not EUDI-conformant. Tokens and baked images grow by
+    several KB. See the Post-Quantum wiki page and
+    `examples/ob3_jwt_vc_mldsa.py`
+
 * v4.6.5 - 2026-11-18
 
   - security(ldp): every description of a node the returned credential is

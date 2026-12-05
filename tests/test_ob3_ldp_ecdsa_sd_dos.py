@@ -251,7 +251,8 @@ class TestNamedNodesAreNotBlankNodes:
     def test_only_metered_canonicalizations_come_from_this_library(
             self, ob3_credential, issuer, monkeypatch):
         # Every URDNA2015 pass a verification starts is either openvc-core's
-        # own (two: the document and the proof options) or a metered one.
+        # own (two: the document and the proof options; since openvc-core
+        # 1.39.0 these run its own budgeted subclass) or a metered one.
         from pyld import canon
         runs = []
         real = canon.URDNA2015.main
@@ -266,12 +267,12 @@ class TestNamedNodesAreNotBlankNodes:
         secured, _ = _hand_signed(doc, issuer)
         runs.clear()
         OB3LdpVerifier().verify(secured)
-        assert runs.count('URDNA2015') == 2, runs
+        assert runs.count('_BudgetedURDNA2015') == 2, runs
         # the proof options and the document, once each: the lines of the
         # document are computed before the delegate runs and read again by
         # the lifecycle check, not canonicalized a third time
         assert runs.count('BoundedURDNA2015') == 2, runs
-        assert set(runs) == {'URDNA2015', 'BoundedURDNA2015'}
+        assert set(runs) == {'_BudgetedURDNA2015', 'BoundedURDNA2015'}
 
     def test_both_views_of_the_statements_are_equal(self, ob3_credential,
                                                     issuer):

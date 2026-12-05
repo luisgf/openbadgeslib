@@ -25,7 +25,7 @@ from typing import Any, Optional, cast
 
 from .badge import BadgeStatus
 from ..util import hash_email, download_file, show_ecc_disclaimer
-from ..keys import KeyType, detect_key_type, key_to_pem
+from ..keys import KeyType, detect_key_type, is_ml_dsa, key_to_pem
 from .._jws.exceptions import JWSException
 from .._jws import verify_block as jws_verify_block
 from .._jws import utils as jws_utils
@@ -58,9 +58,15 @@ class Verifier():
             # which the verification path already accepts — is not rejected here,
             # mirroring OB3Verifier.__init__.
             try:
-                detect_key_type(key_to_pem(self.verify_key))
+                key_type = detect_key_type(key_to_pem(self.verify_key))
             except UnknownKeyType as exc:
                 raise VerifierExceptions(str(exc)) from exc
+            if is_ml_dsa(key_type):
+                # ML-DSA is not defined for OB 1.0 JWS; refuse at construction
+                # rather than fail later inside verification.
+                raise VerifierExceptions(
+                    'ML-DSA keys are not supported for OpenBadges 1.0 (RFC 9964 '
+                    'defines ML-DSA for OB 3.0 JWT-VC only)')
 
     def get_identity(self) -> Optional[str]:
         return self.identity.decode('utf-8') if self.identity is not None else None

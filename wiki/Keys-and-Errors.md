@@ -2,11 +2,11 @@ This page documents the key abstractions in `openbadgeslib.keys` and the full ex
 
 ## Keys
 
-Everything lives in `openbadgeslib.keys`. The library supports three key types, all backed by [`cryptography`](https://cryptography.io/) (already pulled in by `PyJWT[crypto]`): RSA, ECC on the NIST P-256 curve, and Ed25519. Signing and verification run through PyJWT; `keys.py` only generates and parses the key material.
+Everything lives in `openbadgeslib.keys`. The library supports three classical key types, all backed by [`cryptography`](https://cryptography.io/) (already pulled in by `PyJWT[crypto]`): RSA, ECC on the NIST P-256 curve, and Ed25519; plus, **experimentally**, the three ML-DSA parameter sets (see [[Post-Quantum]]). Signing and verification run through PyJWT; `keys.py` only generates and parses the key material.
 
 ### KeyType and the JWS algorithm
 
-`KeyType` is an `enum.Enum` with three members:
+`KeyType` is an `enum.Enum` with three classical members and the experimental ML-DSA ones:
 
 ```python
 from openbadgeslib.keys import KeyType, alg_for_key_type
@@ -14,17 +14,19 @@ from openbadgeslib.keys import KeyType, alg_for_key_type
 KeyType.RSA          # value: 'RSA 2048'
 KeyType.ECC          # value: 'ECC NIST256p'
 KeyType.ED25519      # value: 'Ed25519'
+KeyType.ML_DSA_44    # value: 'ML-DSA-44'  (also ML_DSA_65, ML_DSA_87; experimental)
 
 alg_for_key_type(KeyType.RSA)       # -> 'RS256'
 alg_for_key_type(KeyType.ECC)       # -> 'ES256'
 alg_for_key_type(KeyType.ED25519)   # -> 'EdDSA'
+alg_for_key_type(KeyType.ML_DSA_65) # -> 'ML-DSA-65' (the RFC 9964 alg is the key type's value)
 ```
 
 `alg_for_key_type(key_type)` returns the JWS algorithm the library signs with for a given key type. An unknown type raises `UnknownKeyType`.
 
 ### KeyFactory and the key classes
 
-`KeyFactory(key_type=KeyType.RSA)` returns a fresh key object for the requested type. It returns a `KeyECC` for `KeyType.ECC`, a `KeyRSA` for `KeyType.RSA`, a `KeyEd25519` for `KeyType.ED25519`, and raises `UnknownKeyType` for anything else.
+`KeyFactory(key_type=KeyType.RSA)` returns a fresh key object for the requested type. It returns a `KeyECC` for `KeyType.ECC`, a `KeyRSA` for `KeyType.RSA`, a `KeyEd25519` for `KeyType.ED25519`, a `KeyMLDSA` for an ML-DSA type (`KeyMLDSA(KeyType.ML_DSA_65)`: unencrypted PKCS#8 seed-form private PEM, SubjectPublicKeyInfo public PEM; reading a PEM of another parameter set raises `UnknownKeyType`), and raises `UnknownKeyType` for anything else.
 
 ```python
 from openbadgeslib.keys import KeyFactory, KeyType
@@ -68,10 +70,11 @@ assert key2.get_priv_key_pem() == priv_pem
 ```python
 from openbadgeslib.keys import detect_key_type, KeyType
 
-detect_key_type(priv_pem)   # -> KeyType.RSA, KeyType.ECC, or KeyType.ED25519
+detect_key_type(priv_pem)   # -> KeyType.RSA, KeyType.ECC, KeyType.ED25519,
+                            #    or KeyType.ML_DSA_44/65/87
 ```
 
-`key_to_pem(key)` normalises any supported key into PEM. It exports `cryptography` key objects (RSA, EC and Ed25519, public or private) — what the library produces — and passes `bytes`/`str` through unchanged. It raises `UnknownKeyType` for anything else; since 4.0.0 that includes a live `pycryptodome`/`python-ecdsa` key object (the soft-import shim was removed — pass a `cryptography` key object or PEM instead). It is the single shared implementation used by the OB2 JWS layer and both OB3 signer/verifier.
+`key_to_pem(key)` normalises any supported key into PEM. It exports `cryptography` key objects (RSA, EC, Ed25519 and ML-DSA, public or private) — what the library produces — and passes `bytes`/`str` through unchanged. It raises `UnknownKeyType` for anything else; since 4.0.0 that includes a live `pycryptodome`/`python-ecdsa` key object (the soft-import shim was removed — pass a `cryptography` key object or PEM instead). It is the single shared implementation used by the OB2 JWS layer and both OB3 signer/verifier.
 
 ```python
 from openbadgeslib.keys import key_to_pem

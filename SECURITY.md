@@ -45,7 +45,8 @@ highest-priority areas.
 What the library defends against, and what it delegates to the operator (key
 custody, DNS/TLS for `did:web`, hosting of published documents), is documented
 in the [Security Model](https://github.com/luisgf/openbadgeslib/wiki/Security-Model)
-wiki page. Reports that fall within that model — a bypass of algorithm pinning,
+wiki page. Reports that fall within that model — a bypass of algorithm pinning
+(including the opt-in that gates the experimental ML-DSA algorithms),
 signature or recipient-binding verification, the SSRF/decompression guards, the
 context allowlist, or the status-list checks — are especially welcome.
 

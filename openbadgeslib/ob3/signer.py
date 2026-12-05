@@ -30,7 +30,7 @@ from .credential import OpenBadgeCredential, _SUPPORTED_ALGORITHMS
 from ..util import __version__
 from ..keys import key_to_pem
 from ..errors import ErrorSigningFile, UnsupportedAlgorithm
-from .. import baking
+from .. import _mldsa, baking
 
 
 class OB3Signer:
@@ -40,9 +40,18 @@ class OB3Signer:
         privkey_pem: PEM-encoded private key (bytes, str, or a ``cryptography``
                      key object).  RSA keys produce RS256 tokens; EC keys
                      produce ES256; Ed25519 keys produce EdDSA (pass
-                     ``algorithm='EdDSA'``).
+                     ``algorithm='EdDSA'``); an ML-DSA key signs only
+                     under its own parameter set (``algorithm='ML-DSA-65'``
+                     for an ML-DSA-65 key, …).
         algorithm:   JWS algorithm identifier.  Defaults to 'RS256'.
-                     Supported: RS256/384/512, ES256/384/512, EdDSA.
+                     Supported: RS256/384/512, ES256/384/512, EdDSA, and the
+                     RFC 9964 ML-DSA-44/65/87 (opt-in by choosing them: OB 3.0
+                     §8.2.3 permits other algorithms but warns they limit
+                     interoperability, and most verifiers will not accept
+                     them). A key that does not match the algorithm — another
+                     family, or another ML-DSA parameter set — is refused with
+                     ErrorSigningFile on the first sign, as for the classical
+                     algorithms.
     """
 
     def __init__(self, privkey_pem: Any, algorithm: str = 'RS256') -> None:
@@ -93,18 +102,24 @@ class OB3Signer:
         VCs — e.g. a BitstringStatusListCredential — with one key setup."""
         headers = {"jwk": self._public_jwk()}
         try:
+            if self.algorithm in _mldsa.MLDSA_ALGS:
+                # PyJWT's global registry has no ML-DSA (on purpose, see
+                # _mldsa); its private instance builds the same header —
+                # alg, typ, the embedded jwk — and nothing else.
+                return _mldsa.jwt_encode(payload, self._load_privkey(), self.algorithm,
+                                         headers=headers)
             return jwt.encode(payload, self._load_privkey(), algorithm=self.algorithm,
                               headers=headers)
-        except jwt.exceptions.PyJWTError as exc:
+        except (jwt.exceptions.PyJWTError, UnsupportedAlgorithm) as exc:
             raise ErrorSigningFile(
                 "Could not sign credential with algorithm %s: %s" % (self.algorithm, exc)) from exc
 
     def _public_jwk(self) -> dict[str, Any]:
         """Return the public JWK for the JOSE header, derived from the signing
         key. Derived from the memoised private-key object (which reads the
-        RSA/EC/Ed25519 PEMs this library produces) and serialised with PyJWT's
-        algorithm; only public parameters are included. Computed once and cached
-        per signer (#215)."""
+        RSA/EC/Ed25519/ML-DSA PEMs this library produces) and serialised with
+        PyJWT's algorithm, or as an RFC 9964 AKP JWK for ML-DSA; only public
+        parameters are included. Computed once and cached per signer (#215)."""
         cached = self._public_jwk_cache
         if cached is not None:
             return cached
@@ -113,15 +128,35 @@ class OB3Signer:
             # public_key() is a broad union; we dispatch on self.algorithm, so
             # the concrete type matches the chosen to_jwk. Treat as Any for mypy.
             pub: Any = self._load_privkey().public_key()
-            if self.algorithm.startswith('RS'):
-                jwk_json = RSAAlgorithm.to_jwk(pub)
-            elif self.algorithm.startswith('ES'):
-                jwk_json = ECAlgorithm.to_jwk(pub)
-            else:   # EdDSA / Ed25519
-                jwk_json = OKPAlgorithm.to_jwk(pub)
         except Exception as exc:
             raise ErrorSigningFile("Could not derive the public JWK: %s" % exc) from exc
-        jwk = cast(dict[str, Any], json.loads(jwk_json))
+        # ML-DSA binds one key to one alg, in both directions: refuse an ML-DSA
+        # alg with any other key (another parameter set included) and an
+        # ML-DSA key under a classical alg, before anything is signed.
+        key_alg = _mldsa.mldsa_alg_of(pub)
+        if (self.algorithm in _mldsa.MLDSA_ALGS or key_alg is not None) \
+                and key_alg != self.algorithm:
+            raise ErrorSigningFile(
+                "Could not sign credential with algorithm %s: the key is %s"
+                % (self.algorithm, key_alg or "not an ML-DSA key"))
+        try:
+            if key_alg is not None:
+                # RFC 9964 AKP public JWK: exactly kty, alg, pub.
+                jwk: dict[str, Any] = dict(_mldsa.akp_public_jwk(pub))
+            else:
+                # Explicit per family, so nothing new can fall into the OKP
+                # branch by default.
+                if self.algorithm.startswith('RS'):
+                    jwk_json = RSAAlgorithm.to_jwk(pub)
+                elif self.algorithm.startswith('ES'):
+                    jwk_json = ECAlgorithm.to_jwk(pub)
+                elif self.algorithm == 'EdDSA':
+                    jwk_json = OKPAlgorithm.to_jwk(pub)
+                else:   # unreachable: __init__ admits only the algs above
+                    raise UnsupportedAlgorithm(self.algorithm)
+                jwk = cast(dict[str, Any], json.loads(jwk_json))
+        except Exception as exc:
+            raise ErrorSigningFile("Could not derive the public JWK: %s" % exc) from exc
         self._public_jwk_cache = jwk
         return jwk
 

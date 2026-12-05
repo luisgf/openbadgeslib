@@ -28,7 +28,7 @@ from urllib.parse import unquote_to_bytes, urlparse, urlsplit
 
 from .models import Assertion, CryptographicKey, hash_identity, _parse_iso
 from ..errors import ErrorParsingFile, UnknownKeyType, LibOpenBadgesException
-from ..keys import detect_key_type, key_to_pem
+from ..keys import detect_key_type, is_ml_dsa, key_to_pem
 from ..util import CLOCK_SKEW_LEEWAY, download_file
 from .._jws import utils as jws_utils
 from .._jws import verify_block as jws_verify_block
@@ -81,10 +81,16 @@ class OB2Verifier:
         if pubkey_pem is not None:
             pem = key_to_pem(pubkey_pem)
             try:
-                detect_key_type(pem)
+                key_type = detect_key_type(pem)
             except UnknownKeyType as exc:
                 raise OB2VerificationError(
                     "Unsupported verification key type: %s" % exc) from exc
+            if is_ml_dsa(key_type):
+                # ML-DSA is not defined for OB 2.0 JWS; refuse at construction
+                # rather than fail later inside verification.
+                raise OB2VerificationError(
+                    "Unsupported verification key type: ML-DSA is not defined "
+                    "for OpenBadges 2.0 (RFC 9964 covers OB 3.0 JWT-VC only)")
             self.trusted_pubkey_pem = pem
 
     # ── verification ─────────────────────────────────────────────────────────────

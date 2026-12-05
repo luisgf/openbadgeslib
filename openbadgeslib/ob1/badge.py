@@ -24,7 +24,7 @@
 from enum import Enum
 from typing import Any, Optional, Union, cast
 
-from ..keys import KeyType, detect_key_type
+from ..keys import KeyType, detect_key_type, is_ml_dsa
 from ..errors import (BadgeImgFormatUnsupported, AssertionFormatIncorrect,
                       ErrorParsingFile)
 from .._jws import utils as jws_utils
@@ -179,7 +179,16 @@ class BadgeSigned():
         try:
             fetched = download_file(verify_url)
             key_type = detect_key_type(fetched)
-            pubkey_pem = fetched
+            if is_ml_dsa(key_type):
+                # ML-DSA is not defined for OB 1.0 JWS. Treat the fetched key
+                # as unusable, exactly as before ML-DSA was a known KeyType
+                # (detect_key_type raised and the except below swallowed it):
+                # Badge() would otherwise raise UnknownKeyType out of this
+                # method's except tuple. Verification then fails closed with
+                # MissingKey unless a trusted key is supplied.
+                key_type = None
+            else:
+                pubkey_pem = fetched
         except Exception:
             pass
 

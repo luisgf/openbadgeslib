@@ -113,6 +113,23 @@ hosted_assertions_base = https://www.issuer.badge/issuer/badge_1/assertions/
 private_key = ${paths:base_key}/sign_rsa_key_1.pem
 public_key  = ${paths:base_key}/verify_rsa_key_1.pem
 ; key_type selects the algorithm for openbadges-keygenerator: RSA (default), ECC, or ED25519
+; Experimental post-quantum values: ML-DSA-44, ML-DSA-65, ML-DSA-87 (RFC 9964).
+; Read before choosing one:
+;  - OB 3.0 JWT-VC only (proof_format = vc-jwt, the default). Refused for
+;    OpenBadges 1.0/2.0 (-V 1, -V 2), for proof_format = ldp and for did:key.
+;  - Verifiers must opt in (openbadges-verifier --allow-pq, allow_pq=True in the
+;    library); without it they refuse the badge.
+;  - Signatures are 2.4-4.6 KB, so baked images and tokens grow accordingly.
+;  - Permitted by OB 3.0 section 8.2.3 (RS256 is the minimum; other algorithms
+;    are permitted but limit interoperability), and outside the proof mechanisms
+;    the 1EdTech conformance test suite covers.
+;  - key_type must then name the key files' own parameter set: signing refuses
+;    an ML-DSA key whose key_type is unset (default RSA) or different, or whose
+;    public_key is not the private_key's public half.
+;  - For EUDI contexts the ECCG guidance prefers ML-DSA-65/87 COMBINED with a
+;    classical signature, which this library does not produce. With an ML-DSA
+;    key, x5c issuance and IETF Token Status List tokens are refused, and the
+;    wallet's key proofs stay classical (ES256/ES384/EdDSA).
 key_type    = RSA
 ; OpenBadges 3.0 proof format: vc-jwt (compact JWT-VC, the default) or ldp
 ; (embedded W3C Data Integrity proof, cryptosuite eddsa-rdfc-2022). ldp needs

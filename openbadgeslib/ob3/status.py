@@ -41,7 +41,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, List, Optional, Union
 
 from .credential import OpenBadgeCredential, _parse_iso
-from .verifier import OB3VerificationError
+from .verifier import OB3VerificationError, _check_allow_pq
 from .._jws.utils import base64url_decode
 from .._safejson import loads as loads_untrusted
 from ..util import CLOCK_SKEW_LEEWAY, download_file
@@ -69,7 +69,8 @@ def check_credential_status(
         download: Optional[Callable[[str], bytes]] = None,
         *,
         verify_list: bool = False,
-        list_pubkey_pem: Optional[Union[str, bytes]] = None) -> None:
+        list_pubkey_pem: Optional[Union[str, bytes]] = None,
+        allow_pq: bool = False) -> None:
     """Check every credentialStatus entry, raising OB3VerificationError if the
     credential is revoked/suspended or if its status cannot be determined.
 
@@ -94,7 +95,13 @@ def check_credential_status(
     ``verify_list=True``, the list's issuer and proof). Nothing is remembered
     between calls; pass a :class:`~openbadgeslib.util.CachingDownloader` for
     that.
+
+    ``allow_pq`` is the opt-in to an ML-DSA (RFC 9964) list key, as for
+    :class:`~openbadgeslib.ob3.verifier.OB3Verifier`; without it a list whose
+    key is ML-DSA fails closed. It only matters with ``verify_list=True``, and
+    is validated up front (it must be exactly a bool) either way.
     """
+    _check_allow_pq(allow_pq)
     entries = credential.credential_status
     if len(entries) > MAX_STATUS_ENTRIES:
         raise OB3VerificationError(
@@ -109,7 +116,7 @@ def check_credential_status(
     for entry in entries:
         _check_entry(entry, fetch, badge_issuer=badge_issuer,
                      verify_list=verify_list, list_pubkey_pem=list_pubkey_pem,
-                     fetched=fetched)
+                     fetched=fetched, allow_pq=allow_pq)
 
 
 def _reject_multibit_status_size(raw_size: Any, where: str) -> None:
@@ -137,7 +144,8 @@ def _check_entry(entry: dict[str, Any], download: Callable[[str], bytes],
                  *, badge_issuer: Optional[str] = None,
                  verify_list: bool = False,
                  list_pubkey_pem: Optional[Union[str, bytes]] = None,
-                 fetched: Optional[dict[str, bytes]] = None) -> None:
+                 fetched: Optional[dict[str, bytes]] = None,
+                 allow_pq: bool = False) -> None:
     # *fetched* holds the lists check_credential_status has downloaded so far
     # for this credential, by URL; only the download is skipped on a hit. An
     # entry checked on its own starts with none.
@@ -207,7 +215,7 @@ def _check_entry(entry: dict[str, Any], download: Callable[[str], bytes],
     # badge's, so a compromised status host cannot silently un-revoke.
     if verify_list:
         _verify_list_proof(raw, doc, list_url, badge_issuer, download,
-                           list_pubkey_pem)
+                           list_pubkey_pem, allow_pq)
 
     # The entry's statusPurpose MUST be one the fetched status list declares,
     # otherwise the entry points at the wrong list (fail closed).
@@ -322,7 +330,8 @@ def _check_list_window(doc: dict[str, Any], list_url: str) -> None:
 def _verify_list_proof(raw: bytes, doc: dict[str, Any], list_url: str,
                        badge_issuer: Optional[str],
                        download: Callable[[str], bytes],
-                       list_pubkey_pem: Optional[Union[str, bytes]]) -> None:
+                       list_pubkey_pem: Optional[Union[str, bytes]],
+                       allow_pq: bool = False) -> None:
     """Verify a status list credential's own JWT-VC proof and bind its issuer.
 
     Two checks: (1) the list's ``issuer`` must equal the badge's issuer — a
@@ -344,10 +353,14 @@ def _verify_list_proof(raw: bytes, doc: dict[str, Any], list_url: str,
             "status list %s is not a signed JWT-VC, so its proof cannot be "
             "verified (verify_list=True requires a signed list)" % list_url)
 
+    # allow_pq reaches the verifier unchanged: without it an ML-DSA list key is
+    # refused right here, when the verifier pins its algorithms, before any
+    # signature work — the list then fails closed like any unusable key.
     if list_pubkey_pem is not None:
-        verifier = OB3Verifier(pubkey_pem=list_pubkey_pem)
+        verifier = OB3Verifier(pubkey_pem=list_pubkey_pem, allow_pq=allow_pq)
     elif isinstance(list_issuer, str) and list_issuer.startswith('did:'):
-        verifier = OB3Verifier.for_issuer_did(list_issuer, download=download)
+        verifier = OB3Verifier.for_issuer_did(list_issuer, download=download,
+                                              allow_pq=allow_pq)
     else:
         raise OB3VerificationError(
             "cannot verify status list %s: its issuer %r is not a DID — pass "

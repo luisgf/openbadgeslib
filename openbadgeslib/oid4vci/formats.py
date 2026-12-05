@@ -34,6 +34,10 @@
 # `dc+sd-jwt`. When the wallets this library targets follow, that is an edit to
 # one constant here plus a compatibility alias, not a grep across the package.
 
+from typing import Dict, Tuple
+
+from ..keys import KeyType
+
 #: OB 3.0 as a compact JWT-VC. Revocable: the credential carries a
 #: `credentialStatus` pointing at a Bitstring Status List.
 FORMAT_JWT_VC_JSON = 'jwt_vc_json'
@@ -52,8 +56,45 @@ OID4VCI_FORMATS = (FORMAT_JWT_VC_JSON, FORMAT_SD_JWT_VC)
 #: Formats that cannot be signed with an RSA key. SD-JWT VC has no RSA
 #: algorithm profile, so a badge section pairing `key_type = RSA` with
 #: `vc+sd-jwt` is a configuration that can never issue — rejected at config
-#: load rather than mid-request.
+#: load rather than mid-request. The name predates ML-DSA: it means "not RSA",
+#: not "EC keys only" — an ML-DSA key may sign these too, see
+#: ML_DSA_FORMATS. FORMATS_BY_KEY_TYPE is the complete rule.
 EC_ONLY_FORMATS = (FORMAT_SD_JWT_VC,)
+
+#: Formats an ML-DSA (RFC 9964) badge key can sign — EXPERIMENTAL. Both are
+#: JWS formats: for each, OpenID4VCI 1.0 says the
+#: credential_signing_alg_values_supported values "SHOULD be one of those JWS
+#: Algorithm Names defined in [IANA.JOSE]" (Appendix A.1.1.2 for jwt_vc_json,
+#: A.3.2 for dc+sd-jwt), and RFC 9964 registers ML-DSA-44/65/87 there; RFC 9901
+#: §9.1 leaves the choice of JWS algorithm to the application. ML-DSA alone
+#: is outside the EUDI profile, though: HAIP 1.0 §7 says implementations
+#: "MUST, at a minimum, support" ES256, and the ECCG Agreed Cryptographic
+#: Mechanisms v2.0 that the EUDI ARF points to (Annex 2, OIA_03) note in §5.2
+#: that ML-DSA "shouldn't be used in a standalone way" but combined with a
+#: classically secure mechanism — for JOSE, composite signatures are still an
+#: IETF draft.
+ML_DSA_FORMATS = (FORMAT_JWT_VC_JSON, FORMAT_SD_JWT_VC)
+
+#: The formats each badge key type can sign, for every KeyType: one explicit
+#: entry each, so a key type added to KeyType is a test failure here rather
+#: than a silent "allowed" or "refused" somewhere downstream.
+FORMATS_BY_KEY_TYPE: Dict[KeyType, Tuple[str, ...]] = {
+    KeyType.RSA: tuple(f for f in OID4VCI_FORMATS if f not in EC_ONLY_FORMATS),
+    KeyType.ECC: OID4VCI_FORMATS,
+    KeyType.ED25519: OID4VCI_FORMATS,
+    KeyType.ML_DSA_44: ML_DSA_FORMATS,
+    KeyType.ML_DSA_65: ML_DSA_FORMATS,
+    KeyType.ML_DSA_87: ML_DSA_FORMATS,
+}
+
+
+def key_type_signs_format(key_type: KeyType, credential_format: str) -> bool:
+    """True if a badge key of *key_type* can sign *credential_format*.
+
+    False for a key type or format this table does not know: unknown is
+    refused, never assumed."""
+    return credential_format in FORMATS_BY_KEY_TYPE.get(key_type, ())
+
 
 #: Formats that can carry revocation/suspension status. A badge that opts into
 #: a format outside this set gets an irrevocable credential, which the offer

@@ -28,11 +28,11 @@ import jwt.exceptions
 
 from .credential import OpenBadgeCredential, _parse_iso
 from .._safejson import UntrustedJSONError, check as _check_json
-from ..errors import ErrorParsingFile, UnknownKeyType, LibOpenBadgesException
-from ..keys import KeyType, detect_key_type, key_to_pem
+from ..errors import ErrorParsingFile, UnknownKeyType, LibOpenBadgesException, UnsupportedAlgorithm
+from ..keys import KeyType, detect_key_type, is_ml_dsa, key_to_pem
 from ..util import (CLOCK_SKEW_LEEWAY, normalize_recipient_id,
                     recipient_ids_match)
-from .. import baking
+from .. import _mldsa, baking
 
 _T = TypeVar("_T")
 
@@ -45,6 +45,24 @@ _ALGORITHMS_BY_KEY_TYPE = {
     KeyType.ECC: ['ES256', 'ES384', 'ES512'],
     KeyType.ED25519: ['EdDSA'],
 }
+
+# Raised (as OB3VerificationError) when an ML-DSA key would verify a token but
+# the caller did not opt in. OB 3.0 §8.2.3 says the signing algorithm "MUST be
+# "RS256" as a minimum" and that other algorithms are permitted "but their use
+# limits interoperability", so accepting post-quantum signatures is a decision
+# the caller makes explicitly.
+PQ_OPT_IN_REQUIRED = (
+    "ML-DSA (RFC 9964) verification is experimental and requires allow_pq=True")
+
+
+def _check_allow_pq(allow_pq: Any) -> bool:
+    """Return *allow_pq* if it is exactly a bool. A truthy string read from a
+    config file ("false", "0") must never switch post-quantum verification on,
+    so nothing but True/False is accepted."""
+    if type(allow_pq) is not bool:
+        raise OB3VerificationError(
+            "allow_pq must be a bool, got %s" % type(allow_pq).__name__)
+    return allow_pq
 
 
 def _claim_object_id(value: Any) -> Any:
@@ -150,9 +168,24 @@ class OB3Verifier:
     Args:
         pubkey_pem: PEM-encoded public key (bytes, str, or a ``cryptography``
                     key object).
+        allow_pq:   opt in to ML-DSA (RFC 9964) keys. Off by default: an
+                    ML-DSA key passed here is then refused with
+                    OB3VerificationError when the verifier is built; a did:web
+                    document's ML-DSA key (its first, default key, or one a
+                    token's ``kid`` selects) is refused when a token that
+                    needs it is verified — in every case before any signature
+                    work. When on, an ML-DSA key
+                    accepts exactly its own parameter set (an ML-DSA-44 key
+                    never validates an ML-DSA-65 token, nor any classical
+                    alg); RSA/EC/Ed25519 keys are unaffected by the flag. Must
+                    be exactly ``True`` or ``False``.
     """
 
-    def __init__(self, pubkey_pem: Any, issuer_did: Optional[str] = None) -> None:
+    def __init__(self, pubkey_pem: Any, issuer_did: Optional[str] = None, *,
+                 allow_pq: bool = False) -> None:
+        # Checked first, so a malformed flag is reported as such rather than
+        # masked by a key error.
+        self._allow_pq = _check_allow_pq(allow_pq)
         self.pubkey_pem = key_to_pem(pubkey_pem)
         # When the key was obtained by resolving a DID, remember that DID so
         # verify() can bind the credential's stated issuer to it (see verify()).
@@ -164,22 +197,39 @@ class OB3Verifier:
         self._did_document: Optional[dict[str, Any]] = None
         # Pin the accepted algorithms to this key's type so the token header
         # cannot dictate the algorithm (alg:none / HMAC downgrade / cross-type
-        # confusion are all rejected up front rather than trusted).
-        self._allowed_algorithms = self._pin_algorithms(self.pubkey_pem)
+        # confusion are all rejected up front rather than trusted). None only
+        # for a did:web verifier whose default (first) key is ML-DSA without
+        # the opt-in (see for_issuer_did): that key is refused when a token
+        # needs it, in _key_for_token, and never used.
+        self._allowed_algorithms: Optional[list[str]] = self._pin_algorithms(self.pubkey_pem)
 
-    @staticmethod
-    def _pin_algorithms(pubkey_pem: Union[str, bytes]) -> list[str]:
+    def _pin_algorithms(self, pubkey_pem: Union[str, bytes]) -> list[str]:
         """Return the signature algorithms this key type may validate, so a
-        token header can never dictate the algorithm."""
+        token header can never dictate the algorithm.
+
+        An ML-DSA key pins exactly one algorithm — its own parameter set, the
+        RFC 9964 alg its KeyType is named after — and only when this verifier
+        opted in with ``allow_pq=True``; otherwise it is refused here, before
+        any signature is looked at.
+        """
         try:
             key_type = detect_key_type(pubkey_pem)
         except UnknownKeyType as exc:
             raise OB3VerificationError(
                 "Unsupported verification key type: %s" % exc) from exc
-        return _ALGORITHMS_BY_KEY_TYPE[key_type]
+        if is_ml_dsa(key_type):
+            if not self._allow_pq:
+                raise OB3VerificationError(PQ_OPT_IN_REQUIRED)
+            return [key_type.value]
+        algorithms = _ALGORITHMS_BY_KEY_TYPE.get(key_type)
+        if algorithms is None:      # a KeyType added without a verifier mapping
+            raise OB3VerificationError(
+                "Unsupported verification key type: %s" % key_type.value)
+        return list(algorithms)
 
     @classmethod
-    def for_issuer_did(cls, did: str, download: Any = None) -> "OB3Verifier":
+    def for_issuer_did(cls, did: str, download: Any = None, *,
+                       allow_pq: bool = False) -> "OB3Verifier":
         """Construct a verifier by resolving an issuer DID to its public key.
 
         Supports did:key (offline) and did:web (one HTTPS fetch). Raises
@@ -199,15 +249,40 @@ class OB3Verifier:
         verify() can select the exact key the JWT ``kid`` header names instead
         of assuming the first one; a token with no kid still uses the first
         method, the prior behaviour.
+
+        ``allow_pq`` is as for the constructor and is remembered. It is
+        validated before anything is fetched. For did:web the opt-in is
+        enforced per token, not when the document is read: an ML-DSA key —
+        the first method, used for a token without ``kid``, or the one a
+        ``kid`` names — is refused (before any signature work) only when a
+        token actually needs it, so without the opt-in a document that lists
+        an ML-DSA key first still verifies a token whose ``kid`` names one of
+        its classical methods. did:key defines no ML-DSA key type, so the flag
+        never changes what a did:key resolves to.
         """
+        _check_allow_pq(allow_pq)
         from .did import fetch_did_web_document, pem_for_kid, resolve_did
         if did.startswith('did:web:'):
             document = fetch_did_web_document(did, download)
-            verifier = cls(pubkey_pem=pem_for_kid(document, did),
-                           issuer_did=did)
+            default_pem = pem_for_kid(document, did)
+            try:
+                defer = not allow_pq and is_ml_dsa(detect_key_type(default_pem))
+            except UnknownKeyType:
+                defer = False       # the constructor reports it, as before
+            # The constructor refuses an ML-DSA key without the opt-in. For the
+            # default key of a did:web document that refusal is deferred to the
+            # tokens that use it: the verifier is built with the opt-in only to
+            # get past it, then the caller's flag is restored and the default
+            # key's pin is cleared, so _key_for_token refuses it on use.
+            verifier = cls(pubkey_pem=default_pem, issuer_did=did,
+                           allow_pq=True if defer else allow_pq)
+            if defer:
+                verifier._allow_pq = False
+                verifier._allowed_algorithms = None
             verifier._did_document = document
             return verifier
-        return cls(pubkey_pem=resolve_did(did, download=download), issuer_did=did)
+        return cls(pubkey_pem=resolve_did(did, download=download), issuer_did=did,
+                   allow_pq=allow_pq)
 
     # ── verification ───────────────────────────────────────────────────────────
 
@@ -306,11 +381,23 @@ class OB3Verifier:
 
         Imported lazily so the (network-touching) status module is only pulled
         in when a caller actually opts into status checking.
+
+        The list is verified under this verifier's own ``allow_pq`` setting:
+        the list is signed with the badge key, so a verifier that accepted an
+        ML-DSA badge accepts its ML-DSA list, and one that did not refuses it.
+        A did:web verifier whose default key is ML-DSA, built without the
+        opt-in, refuses ``verify_list=True`` before anything is fetched: that
+        default key is the one the list would be verified with.
         """
+        if verify_list and self._allowed_algorithms is None:
+            # Also refused by the list's own OB3Verifier (it gets the same
+            # allow_pq); refused here first so nothing is downloaded for it.
+            raise OB3VerificationError(PQ_OPT_IN_REQUIRED)
         from .status import check_credential_status
         check_credential_status(
             credential, download=download, verify_list=verify_list,
-            list_pubkey_pem=self.pubkey_pem if verify_list else None)
+            list_pubkey_pem=self.pubkey_pem if verify_list else None,
+            allow_pq=self._allow_pq)
 
     def _key_for_token(
             self, header: dict[str, Any]) -> tuple[Union[str, bytes], list[str]]:
@@ -323,16 +410,20 @@ class OB3Verifier:
         and falls back to the first method when the token carries no kid. A kid
         that names a missing method, or one of a different DID, fails closed
         (see did.pem_for_kid). The algorithms are re-pinned to the selected
-        key's type so the header still cannot dictate the algorithm.
+        key's type so the header still cannot dictate the algorithm, and an
+        ML-DSA key — the selected one, or the default one whose refusal
+        for_issuer_did deferred — is refused here without the opt-in, before
+        any signature work.
         """
-        if self._did_document is None:
-            return self.pubkey_pem, self._allowed_algorithms
-        kid = header.get('kid')
-        if kid is None:
+        document = self._did_document
+        kid = header.get('kid') if document is not None else None
+        if document is None or kid is None:
+            if self._allowed_algorithms is None:
+                raise OB3VerificationError(PQ_OPT_IN_REQUIRED)
             return self.pubkey_pem, self._allowed_algorithms
         from .did import pem_for_kid
         assert self._anchored_did is not None   # set whenever _did_document is
-        pubkey_pem = pem_for_kid(self._did_document, self._anchored_did, kid)
+        pubkey_pem = pem_for_kid(document, self._anchored_did, kid)
         return pubkey_pem, self._pin_algorithms(pubkey_pem)
 
     def _decode_payload(self, token: str) -> dict[str, Any]:
@@ -366,12 +457,25 @@ class OB3Verifier:
             )
 
         try:
-            payload = jwt.decode(
-                token,
-                pubkey_pem,
-                algorithms=allowed_algorithms,
-                options={"verify_aud": False},
-            )
+            if alg in _mldsa.MLDSA_ALGS:
+                # The pin above already fixed alg to this key's one parameter
+                # set. ML-DSA lives on a private PyJWT instance (PyJWT's global
+                # registry has no ML-DSA, by design), which runs the same
+                # header checks (kid, crit) and claim validation and raises the
+                # same exceptions, so the mapping below applies unchanged.
+                payload = _mldsa.jwt_decode(
+                    token,
+                    pubkey_pem,
+                    algorithms=allowed_algorithms,
+                    options={"verify_aud": False},
+                )
+            else:
+                payload = jwt.decode(
+                    token,
+                    pubkey_pem,
+                    algorithms=allowed_algorithms,
+                    options={"verify_aud": False},
+                )
         except jwt.exceptions.ExpiredSignatureError as exc:
             raise OB3VerificationError("Credential has expired") from exc
         except jwt.exceptions.InvalidSignatureError as exc:
@@ -379,6 +483,10 @@ class OB3Verifier:
         except jwt.exceptions.InvalidKeyError as exc:
             raise OB3VerificationError(f"Invalid key for algorithm {alg!r}: {exc}") from exc
         except jwt.exceptions.InvalidTokenError as exc:
+            raise OB3VerificationError(str(exc)) from exc
+        except UnsupportedAlgorithm as exc:
+            # ML-DSA's private PyJWT instance could not be built or failed its
+            # self-check (_mldsa._private_jwt): no verification was possible.
             raise OB3VerificationError(str(exc)) from exc
         # The payload is signed, but by a key the attacker may hold (a did:key
         # is the presenter's own), so it is as untrusted as the header.
@@ -489,7 +597,8 @@ class OB3Verifier:
 # ── endorsements (OB 3.0 endorsementJwt, errata v1.6) ────────────────────────
 
 def verify_endorsement_jwt(token: str, download: Any = None,
-                           endorser_pubkey_pem: Any = None) -> dict[str, Any]:
+                           endorser_pubkey_pem: Any = None, *,
+                           allow_pq: bool = False) -> dict[str, Any]:
     """Verify a compact EndorsementCredential JWT (OB 3.0 ``endorsementJwt``).
 
     An endorsement is a Verifiable Credential a **third party** (the endorser,
@@ -505,7 +614,12 @@ def verify_endorsement_jwt(token: str, download: Any = None,
     covered by ``endorser_pubkey_pem``). The verifier machinery is reused, but
     OB3Verifier.verify() cannot: an EndorsementCredential is not an
     OpenBadgeCredential, so its type check would reject it.
+
+    ``allow_pq`` opts in to an ML-DSA (RFC 9964) endorser key, exactly as for
+    :class:`OB3Verifier`; without it such a key is refused before any
+    signature work.
     """
+    _check_allow_pq(allow_pq)
     if not isinstance(token, str) or token.lstrip().startswith('{'):
         raise OB3VerificationError(
             "endorsementJwt must be a compact JWT string")
@@ -514,9 +628,10 @@ def verify_endorsement_jwt(token: str, download: Any = None,
     endorser = _claim_object_id(unverified.get("issuer")) or unverified.get("iss")
 
     if endorser_pubkey_pem is not None:
-        verifier = OB3Verifier(pubkey_pem=endorser_pubkey_pem)
+        verifier = OB3Verifier(pubkey_pem=endorser_pubkey_pem, allow_pq=allow_pq)
     elif isinstance(endorser, str) and endorser.startswith("did:"):
-        verifier = OB3Verifier.for_issuer_did(endorser, download=download)
+        verifier = OB3Verifier.for_issuer_did(endorser, download=download,
+                                              allow_pq=allow_pq)
     else:
         raise OB3VerificationError(
             "cannot verify endorsement: its issuer %r is not a DID — pass "
